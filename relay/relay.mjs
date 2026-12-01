@@ -1701,6 +1701,12 @@ var require_warnings = __commonJS({
       message: "The headers schema for %s: %s references an external $ref (%s) that is not case-normalized. Header names in the referenced schema keep their original case and will not match the lowercased request headers, so case-insensitive assertions such as required and dependencies may not apply. Inline the header schema instead of referencing it with an external $ref.",
       unlimited: true
     });
+    var FSTSEC003 = createWarning({
+      name: "FastifySecurity",
+      code: "FSTSEC003",
+      message: "The headers schema for %s: %s uses a $ref (%s) inside propertyNames that is not case-normalized. Header names held in the referenced schema keep their original case and will not match the lowercased request headers, so a case-insensitive deny-list or allow-list on header names may not apply. Inline the propertyNames constraint instead of referencing it with a $ref.",
+      unlimited: true
+    });
     var FSTDEP022 = createWarning({
       name: "FastifyWarning",
       code: "FSTDEP022",
@@ -1731,6 +1737,7 @@ var require_warnings = __commonJS({
       FSTWRN004,
       FSTSEC001,
       FSTSEC002,
+      FSTSEC003,
       FSTDEP022,
       FSTDEP023,
       FSTDEP024,
@@ -2187,6 +2194,7 @@ var require_errors2 = __commonJS({
         "Method '%s' must provide a 'Content-Type' header.",
         400
       ),
+      // No longer thrown, kept exported until v6 to avoid a breaking change
       FST_ERR_ROUTE_MISSING_CONTENT: createError(
         "FST_ERR_ROUTE_MISSING_CONTENT",
         "Method '%s' must provide a request body.",
@@ -3017,8 +3025,10 @@ var require_error_status = __commonJS({
     } = require_symbols2();
     function setErrorStatusCode(reply, err) {
       if (!reply[kReplyHasStatusCode] || reply.statusCode === 200) {
-        const statusCode = err && (err.statusCode || err.status);
-        reply.code(statusCode >= 400 ? statusCode : 500);
+        let statusCode = 500;
+        if (err?.statusCode >= 400 && err.statusCode <= 599) statusCode = err.statusCode;
+        else if (err?.status >= 400 && err.status <= 599) statusCode = err.status;
+        reply.code(statusCode);
       }
     }
     module.exports = { setErrorStatusCode };
@@ -3103,7 +3113,7 @@ var require_validation = __commonJS({
     var {
       FST_ERR_SCH_RESPONSE_SCHEMA_NOT_NESTED_2XX
     } = require_errors2();
-    var { FSTWRN001, FSTSEC002 } = require_warnings();
+    var { FSTWRN001, FSTSEC002, FSTSEC003 } = require_warnings();
     function compileSchemasForSerialization(context, compile) {
       if (!context.schema || !context.schema.response) {
         return;
@@ -3139,9 +3149,9 @@ var require_validation = __commonJS({
         return acc;
       }, {});
     }
-    function lowerCaseHeadersSchema(schema) {
+    function lowerCaseHeadersSchema(schema, insidePropertyNames = false) {
       if (Array.isArray(schema)) {
-        return schema.map(lowerCaseHeadersSchema);
+        return schema.map((item) => lowerCaseHeadersSchema(item, insidePropertyNames));
       }
       if (schema === null || typeof schema !== "object") {
         return schema;
@@ -3157,7 +3167,7 @@ var require_validation = __commonJS({
             }
             const normalized = {};
             for (const prop of Object.keys(value)) {
-              normalized[prop.toLowerCase()] = lowerCaseHeadersSchema(value[prop]);
+              normalized[prop.toLowerCase()] = lowerCaseHeadersSchema(value[prop], insidePropertyNames);
             }
             result.properties = normalized;
             break;
@@ -3176,7 +3186,7 @@ var require_validation = __commonJS({
               if (Array.isArray(depValue)) {
                 normalized[dep.toLowerCase()] = depValue.map((name) => name.toLowerCase());
               } else {
-                normalized[dep.toLowerCase()] = lowerCaseHeadersSchema(depValue);
+                normalized[dep.toLowerCase()] = lowerCaseHeadersSchema(depValue, insidePropertyNames);
               }
             }
             result.dependencies = normalized;
@@ -3189,7 +3199,7 @@ var require_validation = __commonJS({
             }
             const normalized = {};
             for (const dep of Object.keys(value)) {
-              normalized[dep.toLowerCase()] = lowerCaseHeadersSchema(value[dep]);
+              normalized[dep.toLowerCase()] = lowerCaseHeadersSchema(value[dep], insidePropertyNames);
             }
             result.dependentSchemas = normalized;
             break;
@@ -3222,12 +3232,21 @@ var require_validation = __commonJS({
           case "unevaluatedItems":
           case "unevaluatedProperties":
           case "contains":
-          case "propertyNames":
           case "contentSchema":
-            result[key] = lowerCaseHeadersSchema(value);
+            result[key] = lowerCaseHeadersSchema(value, insidePropertyNames);
+            break;
+          case "propertyNames":
+            result[key] = lowerCaseHeadersSchema(value, true);
             break;
           // Maps of subschemas whose keys are not header names (definition names,
           // regex patterns): keep the keys, normalize the subschema values.
+          //
+          // `patternProperties` keys are regular expressions matched against the
+          // already-lowercased header names and are left as-is: a regular expression
+          // cannot be safely lowercased. The same applies to a `propertyNames`
+          // `pattern`. A header-name pattern written in canonical case will not match
+          // the lowercased request headers, so it must be authored to match
+          // lowercase. See docs/Reference/Validation-and-Serialization.md.
           case "definitions":
           case "$defs":
           case "patternProperties": {
@@ -3237,13 +3256,19 @@ var require_validation = __commonJS({
             }
             const normalized = {};
             for (const k of Object.keys(value)) {
-              normalized[k] = lowerCaseHeadersSchema(value[k]);
+              normalized[k] = lowerCaseHeadersSchema(value[k], insidePropertyNames);
             }
             result[key] = normalized;
             break;
           }
           default:
-            result[key] = value;
+            if (insidePropertyNames && key === "enum" && Array.isArray(value)) {
+              result[key] = value.map((item) => typeof item === "string" ? item.toLowerCase() : item);
+            } else if (insidePropertyNames && key === "const" && typeof value === "string") {
+              result[key] = value.toLowerCase();
+            } else {
+              result[key] = value;
+            }
         }
       }
       return result;
@@ -3268,6 +3293,26 @@ var require_validation = __commonJS({
       }
       return void 0;
     }
+    function findPropertyNamesRef(schema, insidePropertyNames = false) {
+      if (Array.isArray(schema)) {
+        for (const item of schema) {
+          const ref = findPropertyNamesRef(item, insidePropertyNames);
+          if (ref !== void 0) return ref;
+        }
+        return void 0;
+      }
+      if (schema === null || typeof schema !== "object") {
+        return void 0;
+      }
+      if (insidePropertyNames && typeof schema.$ref === "string" && schema.$ref[0] === "#") {
+        return schema.$ref;
+      }
+      for (const key of Object.keys(schema)) {
+        const ref = findPropertyNamesRef(schema[key], insidePropertyNames || key === "propertyNames");
+        if (ref !== void 0) return ref;
+      }
+      return void 0;
+    }
     function compileSchemasForValidation(context, compile, isCustom) {
       const { schema } = context;
       if (!schema) {
@@ -3283,6 +3328,10 @@ var require_validation = __commonJS({
           const externalRef = findExternalHeaderRef(headers);
           if (externalRef !== void 0) {
             FSTSEC002(method, url, externalRef);
+          }
+          const propertyNamesRef = findPropertyNamesRef(headers);
+          if (propertyNamesRef !== void 0) {
+            FSTSEC003(method, url, propertyNamesRef);
           }
           context[headersSchema] = compile({ schema: headersSchemaLowerCase, method, url, httpPart: "headers" });
         }
@@ -4131,12 +4180,12 @@ var require_toad_cache = __commonJS({
 var require_content_type = __commonJS({
   "node_modules/fastify/lib/content-type.js"(exports, module) {
     "use strict";
-    var { LruMap: Lru } = require_toad_cache();
+    var { FifoMap: Fifo } = require_toad_cache();
     var keyValuePairsReg = /(?:^|;)\s*([\w!#$%&'*+.^`|~-]+)=("(?:[\t\u0020\u0021\u0023-\u005b\u005d-\u007e\u0080-\u00ff]|\\[\t\u0020-\u00ff])*"|[\w!#$%&'*+.^`|~-]+)/gu;
     var quotedPairReg = /\\([\t\u0020-\u00ff])/gu;
     var typeNameReg = /^[\w!#$%&'*+.^`|~-]+$/;
     var subtypeNameReg = /^[\w!#$%&'*+.^`|~-]+\s*$/;
-    var cache = new Lru(100);
+    var cache = new Fifo(100);
     var ContentType = class _ContentType {
       #valid = false;
       #empty = true;
@@ -4147,7 +4196,7 @@ var require_content_type = __commonJS({
       /**
        * The shared cache of ContentType instances. The cache is used to avoid
        * creating multiple instances of ContentType for the same header value.
-       * @type {Lru<ContentType>}
+       * @type {Fifo<ContentType>}
        */
       static get cache() {
         return cache;
@@ -4265,8 +4314,7 @@ var require_handle_request = __commonJS({
     var { preValidationHookRunner, preHandlerHookRunner } = require_hooks();
     var {
       FST_ERR_CTP_INVALID_MEDIA_TYPE,
-      FST_ERR_ROUTE_MISSING_CONTENT_TYPE,
-      FST_ERR_ROUTE_MISSING_CONTENT
+      FST_ERR_ROUTE_MISSING_CONTENT_TYPE
     } = require_errors2();
     var { setErrorStatusCode } = require_error_status();
     var {
@@ -4300,14 +4348,12 @@ var require_handle_request = __commonJS({
             reply.status(400).send(new FST_ERR_ROUTE_MISSING_CONTENT_TYPE(method));
             return;
           }
-          if (isEmptyBody(headers)) {
-            reply[kReplyIsError] = true;
-            reply.status(400).send(new FST_ERR_ROUTE_MISSING_CONTENT(method));
-            return;
-          }
         }
         if (ctHeader === void 0) {
-          if (isEmptyBody(headers)) {
+          const contentLength = headers["content-length"];
+          const transferEncoding = headers["transfer-encoding"];
+          const isEmptyBody = transferEncoding === void 0 && (contentLength === void 0 || contentLength === "0");
+          if (isEmptyBody) {
             handler(request, reply);
             return;
           }
@@ -4342,11 +4388,6 @@ var require_handle_request = __commonJS({
       } catch (err) {
         preValidationCallback(err, request, reply);
       }
-    }
-    function isEmptyBody(headers) {
-      const contentLength = headers["content-length"];
-      const transferEncoding = headers["transfer-encoding"];
-      return transferEncoding === void 0 && (contentLength === void 0 || contentLength === "0");
     }
     function preValidationCallback(err, request, reply) {
       if (reply.sent === true) return;
@@ -4450,7 +4491,7 @@ var require_config_validator = __commonJS({
     "use strict";
     module.exports = validate10;
     module.exports.default = validate10;
-    var schema11 = { "type": "object", "additionalProperties": false, "properties": { "connectionTimeout": { "type": "integer", "default": 0 }, "keepAliveTimeout": { "type": "integer", "default": 72e3 }, "forceCloseConnections": { "oneOf": [{ "type": "string", "pattern": "idle" }, { "type": "boolean" }] }, "maxRequestsPerSocket": { "type": "integer", "default": 0, "nullable": true }, "requestTimeout": { "type": "integer", "default": 0 }, "handlerTimeout": { "type": "integer", "default": 0 }, "bodyLimit": { "type": "integer", "default": 1048576 }, "caseSensitive": { "type": "boolean", "default": true }, "allowUnsafeRegex": { "type": "boolean", "default": false }, "http2": { "type": "boolean" }, "https": { "if": { "not": { "oneOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["allowHTTP1"], "properties": { "allowHTTP1": { "type": "boolean" } } }] } }, "then": { "setDefaultValue": true } }, "ignoreTrailingSlash": { "type": "boolean", "default": false }, "ignoreDuplicateSlashes": { "type": "boolean", "default": false }, "disableRequestLogging": { "default": false }, "maxParamLength": { "type": "integer", "default": 100 }, "onProtoPoisoning": { "type": "string", "default": "error" }, "onConstructorPoisoning": { "type": "string", "default": "error" }, "pluginTimeout": { "type": "integer", "default": 1e4 }, "requestIdHeader": { "anyOf": [{ "type": "boolean" }, { "type": "string" }], "default": false }, "requestIdLogLabel": { "type": "string", "default": "reqId" }, "http2SessionTimeout": { "type": "integer", "default": 72e3 }, "exposeHeadRoutes": { "type": "boolean", "default": true }, "useSemicolonDelimiter": { "type": "boolean", "default": false }, "routerOptions": { "type": "object", "additionalProperties": true, "properties": { "ignoreTrailingSlash": { "type": "boolean", "default": false }, "ignoreDuplicateSlashes": { "type": "boolean", "default": false }, "maxParamLength": { "type": "integer", "default": 100 }, "allowUnsafeRegex": { "type": "boolean", "default": false }, "useSemicolonDelimiter": { "type": "boolean", "default": false } } }, "constraints": { "type": "object", "additionalProperties": { "type": "object", "required": ["name", "storage", "validate", "deriveConstraint"], "additionalProperties": true, "properties": { "name": { "type": "string" }, "storage": {}, "validate": {}, "deriveConstraint": {} } } } } };
+    var schema11 = { "type": "object", "additionalProperties": false, "properties": { "connectionTimeout": { "type": "integer", "default": 0 }, "keepAliveTimeout": { "type": "integer", "default": 72e3 }, "forceCloseConnections": { "oneOf": [{ "type": "string", "pattern": "idle" }, { "type": "boolean" }] }, "maxRequestsPerSocket": { "type": "integer", "default": 0, "nullable": true }, "requestTimeout": { "type": "integer", "default": 0 }, "handlerTimeout": { "type": "integer", "default": 0 }, "bodyLimit": { "type": "integer", "default": 1048576 }, "caseSensitive": { "type": "boolean", "default": true }, "allowUnsafeRegex": { "type": "boolean", "default": false }, "http2": { "type": "boolean" }, "https": { "if": { "not": { "oneOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["allowHTTP1"], "properties": { "allowHTTP1": { "type": "boolean" } } }] } }, "then": { "setDefaultValue": true } }, "ignoreTrailingSlash": { "type": "boolean", "default": false }, "ignoreDuplicateSlashes": { "type": "boolean", "default": false }, "disableRequestLogging": { "default": false }, "maxParamLength": { "type": "integer", "default": 100 }, "onProtoPoisoning": { "type": "string", "default": "error" }, "onConstructorPoisoning": { "type": "string", "default": "error" }, "pluginTimeout": { "type": "integer", "default": 1e4 }, "requestIdHeader": { "anyOf": [{ "type": "boolean" }, { "type": "string" }], "default": false }, "requestIdLogLabel": { "type": "string", "default": "reqId" }, "http2SessionTimeout": { "type": "integer", "default": 72e3 }, "exposeHeadRoutes": { "type": "boolean", "default": true }, "useSemicolonDelimiter": { "type": "boolean", "default": false }, "routerOptions": { "type": "object", "additionalProperties": true, "properties": { "compile": { "type": "boolean", "default": false }, "ignoreTrailingSlash": { "type": "boolean", "default": false }, "ignoreDuplicateSlashes": { "type": "boolean", "default": false }, "maxParamLength": { "type": "integer", "default": 100 }, "allowUnsafeRegex": { "type": "boolean", "default": false }, "useSemicolonDelimiter": { "type": "boolean", "default": false } } }, "constraints": { "type": "object", "additionalProperties": { "type": "object", "required": ["name", "storage", "validate", "deriveConstraint"], "additionalProperties": true, "properties": { "name": { "type": "string" }, "storage": {}, "validate": {}, "deriveConstraint": {} } } } } };
     var func2 = Object.prototype.hasOwnProperty;
     var pattern0 = new RegExp("idle", "u");
     function validate10(data, { instancePath = "", parentData, parentDataProperty, rootData = data } = {}) {
@@ -5371,6 +5412,9 @@ var require_config_validator = __commonJS({
                                                           const _errs69 = errors;
                                                           if (errors === _errs69) {
                                                             if (data23 && typeof data23 == "object" && !Array.isArray(data23)) {
+                                                              if (data23.compile === void 0) {
+                                                                data23.compile = false;
+                                                              }
                                                               if (data23.ignoreTrailingSlash === void 0) {
                                                                 data23.ignoreTrailingSlash = false;
                                                               }
@@ -5386,7 +5430,7 @@ var require_config_validator = __commonJS({
                                                               if (data23.useSemicolonDelimiter === void 0) {
                                                                 data23.useSemicolonDelimiter = false;
                                                               }
-                                                              let data24 = data23.ignoreTrailingSlash;
+                                                              let data24 = data23.compile;
                                                               const _errs72 = errors;
                                                               if (typeof data24 !== "boolean") {
                                                                 let coerced26 = void 0;
@@ -5396,20 +5440,20 @@ var require_config_validator = __commonJS({
                                                                   } else if (data24 === "true" || data24 === 1) {
                                                                     coerced26 = true;
                                                                   } else {
-                                                                    validate10.errors = [{ instancePath: instancePath + "/routerOptions/ignoreTrailingSlash", schemaPath: "#/properties/routerOptions/properties/ignoreTrailingSlash/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
+                                                                    validate10.errors = [{ instancePath: instancePath + "/routerOptions/compile", schemaPath: "#/properties/routerOptions/properties/compile/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
                                                                     return false;
                                                                   }
                                                                 }
                                                                 if (coerced26 !== void 0) {
                                                                   data24 = coerced26;
                                                                   if (data23 !== void 0) {
-                                                                    data23["ignoreTrailingSlash"] = coerced26;
+                                                                    data23["compile"] = coerced26;
                                                                   }
                                                                 }
                                                               }
                                                               var valid7 = _errs72 === errors;
                                                               if (valid7) {
-                                                                let data25 = data23.ignoreDuplicateSlashes;
+                                                                let data25 = data23.ignoreTrailingSlash;
                                                                 const _errs74 = errors;
                                                                 if (typeof data25 !== "boolean") {
                                                                   let coerced27 = void 0;
@@ -5419,65 +5463,65 @@ var require_config_validator = __commonJS({
                                                                     } else if (data25 === "true" || data25 === 1) {
                                                                       coerced27 = true;
                                                                     } else {
-                                                                      validate10.errors = [{ instancePath: instancePath + "/routerOptions/ignoreDuplicateSlashes", schemaPath: "#/properties/routerOptions/properties/ignoreDuplicateSlashes/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
+                                                                      validate10.errors = [{ instancePath: instancePath + "/routerOptions/ignoreTrailingSlash", schemaPath: "#/properties/routerOptions/properties/ignoreTrailingSlash/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
                                                                       return false;
                                                                     }
                                                                   }
                                                                   if (coerced27 !== void 0) {
                                                                     data25 = coerced27;
                                                                     if (data23 !== void 0) {
-                                                                      data23["ignoreDuplicateSlashes"] = coerced27;
+                                                                      data23["ignoreTrailingSlash"] = coerced27;
                                                                     }
                                                                   }
                                                                 }
                                                                 var valid7 = _errs74 === errors;
                                                                 if (valid7) {
-                                                                  let data26 = data23.maxParamLength;
+                                                                  let data26 = data23.ignoreDuplicateSlashes;
                                                                   const _errs76 = errors;
-                                                                  if (!(typeof data26 == "number" && (!(data26 % 1) && !isNaN(data26)) && isFinite(data26))) {
-                                                                    let dataType28 = typeof data26;
+                                                                  if (typeof data26 !== "boolean") {
                                                                     let coerced28 = void 0;
                                                                     if (!(coerced28 !== void 0)) {
-                                                                      if (dataType28 === "boolean" || data26 === null || dataType28 === "string" && data26 && data26 == +data26 && !(data26 % 1)) {
-                                                                        coerced28 = +data26;
+                                                                      if (data26 === "false" || data26 === 0 || data26 === null) {
+                                                                        coerced28 = false;
+                                                                      } else if (data26 === "true" || data26 === 1) {
+                                                                        coerced28 = true;
                                                                       } else {
-                                                                        validate10.errors = [{ instancePath: instancePath + "/routerOptions/maxParamLength", schemaPath: "#/properties/routerOptions/properties/maxParamLength/type", keyword: "type", params: { type: "integer" }, message: "must be integer" }];
+                                                                        validate10.errors = [{ instancePath: instancePath + "/routerOptions/ignoreDuplicateSlashes", schemaPath: "#/properties/routerOptions/properties/ignoreDuplicateSlashes/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
                                                                         return false;
                                                                       }
                                                                     }
                                                                     if (coerced28 !== void 0) {
                                                                       data26 = coerced28;
                                                                       if (data23 !== void 0) {
-                                                                        data23["maxParamLength"] = coerced28;
+                                                                        data23["ignoreDuplicateSlashes"] = coerced28;
                                                                       }
                                                                     }
                                                                   }
                                                                   var valid7 = _errs76 === errors;
                                                                   if (valid7) {
-                                                                    let data27 = data23.allowUnsafeRegex;
+                                                                    let data27 = data23.maxParamLength;
                                                                     const _errs78 = errors;
-                                                                    if (typeof data27 !== "boolean") {
+                                                                    if (!(typeof data27 == "number" && (!(data27 % 1) && !isNaN(data27)) && isFinite(data27))) {
+                                                                      let dataType29 = typeof data27;
                                                                       let coerced29 = void 0;
                                                                       if (!(coerced29 !== void 0)) {
-                                                                        if (data27 === "false" || data27 === 0 || data27 === null) {
-                                                                          coerced29 = false;
-                                                                        } else if (data27 === "true" || data27 === 1) {
-                                                                          coerced29 = true;
+                                                                        if (dataType29 === "boolean" || data27 === null || dataType29 === "string" && data27 && data27 == +data27 && !(data27 % 1)) {
+                                                                          coerced29 = +data27;
                                                                         } else {
-                                                                          validate10.errors = [{ instancePath: instancePath + "/routerOptions/allowUnsafeRegex", schemaPath: "#/properties/routerOptions/properties/allowUnsafeRegex/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
+                                                                          validate10.errors = [{ instancePath: instancePath + "/routerOptions/maxParamLength", schemaPath: "#/properties/routerOptions/properties/maxParamLength/type", keyword: "type", params: { type: "integer" }, message: "must be integer" }];
                                                                           return false;
                                                                         }
                                                                       }
                                                                       if (coerced29 !== void 0) {
                                                                         data27 = coerced29;
                                                                         if (data23 !== void 0) {
-                                                                          data23["allowUnsafeRegex"] = coerced29;
+                                                                          data23["maxParamLength"] = coerced29;
                                                                         }
                                                                       }
                                                                     }
                                                                     var valid7 = _errs78 === errors;
                                                                     if (valid7) {
-                                                                      let data28 = data23.useSemicolonDelimiter;
+                                                                      let data28 = data23.allowUnsafeRegex;
                                                                       const _errs80 = errors;
                                                                       if (typeof data28 !== "boolean") {
                                                                         let coerced30 = void 0;
@@ -5487,18 +5531,42 @@ var require_config_validator = __commonJS({
                                                                           } else if (data28 === "true" || data28 === 1) {
                                                                             coerced30 = true;
                                                                           } else {
-                                                                            validate10.errors = [{ instancePath: instancePath + "/routerOptions/useSemicolonDelimiter", schemaPath: "#/properties/routerOptions/properties/useSemicolonDelimiter/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
+                                                                            validate10.errors = [{ instancePath: instancePath + "/routerOptions/allowUnsafeRegex", schemaPath: "#/properties/routerOptions/properties/allowUnsafeRegex/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
                                                                             return false;
                                                                           }
                                                                         }
                                                                         if (coerced30 !== void 0) {
                                                                           data28 = coerced30;
                                                                           if (data23 !== void 0) {
-                                                                            data23["useSemicolonDelimiter"] = coerced30;
+                                                                            data23["allowUnsafeRegex"] = coerced30;
                                                                           }
                                                                         }
                                                                       }
                                                                       var valid7 = _errs80 === errors;
+                                                                      if (valid7) {
+                                                                        let data29 = data23.useSemicolonDelimiter;
+                                                                        const _errs82 = errors;
+                                                                        if (typeof data29 !== "boolean") {
+                                                                          let coerced31 = void 0;
+                                                                          if (!(coerced31 !== void 0)) {
+                                                                            if (data29 === "false" || data29 === 0 || data29 === null) {
+                                                                              coerced31 = false;
+                                                                            } else if (data29 === "true" || data29 === 1) {
+                                                                              coerced31 = true;
+                                                                            } else {
+                                                                              validate10.errors = [{ instancePath: instancePath + "/routerOptions/useSemicolonDelimiter", schemaPath: "#/properties/routerOptions/properties/useSemicolonDelimiter/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" }];
+                                                                              return false;
+                                                                            }
+                                                                          }
+                                                                          if (coerced31 !== void 0) {
+                                                                            data29 = coerced31;
+                                                                            if (data23 !== void 0) {
+                                                                              data23["useSemicolonDelimiter"] = coerced31;
+                                                                            }
+                                                                          }
+                                                                        }
+                                                                        var valid7 = _errs82 === errors;
+                                                                      }
                                                                     }
                                                                   }
                                                                 }
@@ -5514,39 +5582,39 @@ var require_config_validator = __commonJS({
                                                         }
                                                         if (valid0) {
                                                           if (data.constraints !== void 0) {
-                                                            let data29 = data.constraints;
-                                                            const _errs82 = errors;
-                                                            if (errors === _errs82) {
-                                                              if (data29 && typeof data29 == "object" && !Array.isArray(data29)) {
-                                                                for (const key2 in data29) {
-                                                                  let data30 = data29[key2];
-                                                                  const _errs85 = errors;
-                                                                  if (errors === _errs85) {
-                                                                    if (data30 && typeof data30 == "object" && !Array.isArray(data30)) {
+                                                            let data30 = data.constraints;
+                                                            const _errs84 = errors;
+                                                            if (errors === _errs84) {
+                                                              if (data30 && typeof data30 == "object" && !Array.isArray(data30)) {
+                                                                for (const key2 in data30) {
+                                                                  let data31 = data30[key2];
+                                                                  const _errs87 = errors;
+                                                                  if (errors === _errs87) {
+                                                                    if (data31 && typeof data31 == "object" && !Array.isArray(data31)) {
                                                                       let missing1;
-                                                                      if (data30.name === void 0 && (missing1 = "name") || data30.storage === void 0 && (missing1 = "storage") || data30.validate === void 0 && (missing1 = "validate") || data30.deriveConstraint === void 0 && (missing1 = "deriveConstraint")) {
+                                                                      if (data31.name === void 0 && (missing1 = "name") || data31.storage === void 0 && (missing1 = "storage") || data31.validate === void 0 && (missing1 = "validate") || data31.deriveConstraint === void 0 && (missing1 = "deriveConstraint")) {
                                                                         validate10.errors = [{ instancePath: instancePath + "/constraints/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/constraints/additionalProperties/required", keyword: "required", params: { missingProperty: missing1 }, message: "must have required property '" + missing1 + "'" }];
                                                                         return false;
                                                                       } else {
-                                                                        if (data30.name !== void 0) {
-                                                                          let data31 = data30.name;
-                                                                          if (typeof data31 !== "string") {
-                                                                            let dataType31 = typeof data31;
-                                                                            let coerced31 = void 0;
-                                                                            if (!(coerced31 !== void 0)) {
-                                                                              if (dataType31 == "number" || dataType31 == "boolean") {
-                                                                                coerced31 = "" + data31;
-                                                                              } else if (data31 === null) {
-                                                                                coerced31 = "";
+                                                                        if (data31.name !== void 0) {
+                                                                          let data32 = data31.name;
+                                                                          if (typeof data32 !== "string") {
+                                                                            let dataType32 = typeof data32;
+                                                                            let coerced32 = void 0;
+                                                                            if (!(coerced32 !== void 0)) {
+                                                                              if (dataType32 == "number" || dataType32 == "boolean") {
+                                                                                coerced32 = "" + data32;
+                                                                              } else if (data32 === null) {
+                                                                                coerced32 = "";
                                                                               } else {
                                                                                 validate10.errors = [{ instancePath: instancePath + "/constraints/" + key2.replace(/~/g, "~0").replace(/\//g, "~1") + "/name", schemaPath: "#/properties/constraints/additionalProperties/properties/name/type", keyword: "type", params: { type: "string" }, message: "must be string" }];
                                                                                 return false;
                                                                               }
                                                                             }
-                                                                            if (coerced31 !== void 0) {
-                                                                              data31 = coerced31;
-                                                                              if (data30 !== void 0) {
-                                                                                data30["name"] = coerced31;
+                                                                            if (coerced32 !== void 0) {
+                                                                              data32 = coerced32;
+                                                                              if (data31 !== void 0) {
+                                                                                data31["name"] = coerced32;
                                                                               }
                                                                             }
                                                                           }
@@ -5557,7 +5625,7 @@ var require_config_validator = __commonJS({
                                                                       return false;
                                                                     }
                                                                   }
-                                                                  var valid8 = _errs85 === errors;
+                                                                  var valid8 = _errs87 === errors;
                                                                   if (!valid8) {
                                                                     break;
                                                                   }
@@ -5567,7 +5635,7 @@ var require_config_validator = __commonJS({
                                                                 return false;
                                                               }
                                                             }
-                                                            var valid0 = _errs82 === errors;
+                                                            var valid0 = _errs84 === errors;
                                                           } else {
                                                             var valid0 = true;
                                                           }
@@ -5603,7 +5671,7 @@ var require_config_validator = __commonJS({
       validate10.errors = vErrors;
       return errors === 0;
     }
-    module.exports.defaultInitOptions = { "connectionTimeout": 0, "keepAliveTimeout": 72e3, "maxRequestsPerSocket": 0, "requestTimeout": 0, "handlerTimeout": 0, "bodyLimit": 1048576, "caseSensitive": true, "allowUnsafeRegex": false, "disableRequestLogging": false, "ignoreTrailingSlash": false, "ignoreDuplicateSlashes": false, "maxParamLength": 100, "onProtoPoisoning": "error", "onConstructorPoisoning": "error", "pluginTimeout": 1e4, "requestIdHeader": false, "requestIdLogLabel": "reqId", "http2SessionTimeout": 72e3, "exposeHeadRoutes": true, "useSemicolonDelimiter": false, "allowErrorHandlerOverride": true, "routerOptions": { "ignoreTrailingSlash": false, "ignoreDuplicateSlashes": false, "maxParamLength": 100, "allowUnsafeRegex": false, "useSemicolonDelimiter": false } };
+    module.exports.defaultInitOptions = { "connectionTimeout": 0, "keepAliveTimeout": 72e3, "maxRequestsPerSocket": 0, "requestTimeout": 0, "handlerTimeout": 0, "bodyLimit": 1048576, "caseSensitive": true, "allowUnsafeRegex": false, "disableRequestLogging": false, "ignoreTrailingSlash": false, "ignoreDuplicateSlashes": false, "maxParamLength": 100, "onProtoPoisoning": "error", "onConstructorPoisoning": "error", "pluginTimeout": 1e4, "requestIdHeader": false, "requestIdLogLabel": "reqId", "http2SessionTimeout": 72e3, "exposeHeadRoutes": true, "useSemicolonDelimiter": false, "allowErrorHandlerOverride": true, "routerOptions": { "compile": false, "ignoreTrailingSlash": false, "ignoreDuplicateSlashes": false, "maxParamLength": 100, "allowUnsafeRegex": false, "useSemicolonDelimiter": false } };
   }
 });
 
@@ -11117,10 +11185,18 @@ var require_error_handler = __commonJS({
       const context = reply[kRouteContext];
       if (reply[kReplyNextErrorHandler] === false) {
         fallbackErrorHandler(error, reply, function(reply2, payload) {
+          if (reply2.raw.headersSent === true || reply2.raw.destroyed === true) {
+            reply2.raw.destroy(error);
+            return;
+          }
           try {
             reply2.raw.writeHead(reply2.raw.statusCode, reply2[kReplyHeaders]);
           } catch (error2) {
             reply2.server[kLogController].writeHeadError(error2, reply2.request, reply2);
+            if (error2.code === "ERR_HTTP_HEADERS_SENT" || reply2.raw.headersSent === true || reply2.raw.destroyed === true) {
+              reply2.raw.destroy(error2);
+              return;
+            }
             reply2.raw.writeHead(reply2.raw.statusCode);
           }
           reply2.raw.end(payload);
@@ -11200,15 +11276,15 @@ var require_error_handler = __commonJS({
     function setErrorHeaders(error, reply) {
       const res = reply.raw;
       let statusCode = res.statusCode;
-      statusCode = statusCode >= 400 ? statusCode : 500;
+      statusCode = statusCode >= 400 && statusCode <= 599 ? statusCode : 500;
       if (error != null) {
         if (error.headers !== void 0) {
           reply.headers(error.headers);
         }
-        if (error.status >= 400) {
-          statusCode = error.status;
-        } else if (error.statusCode >= 400) {
+        if (error.statusCode >= 400 && error.statusCode <= 599) {
           statusCode = error.statusCode;
+        } else if (error.status >= 400 && error.status <= 599) {
+          statusCode = error.status;
         }
       }
       res.statusCode = statusCode;
@@ -11256,10 +11332,11 @@ var require_decorate = __commonJS({
       if (!checkExistence(this, name)) {
         throw new FST_ERR_DEC_UNDECLARED(name, "instance");
       }
-      if (typeof this[name] === "function") {
-        return this[name].bind(this);
+      const decorator = this[name];
+      if (typeof decorator === "function") {
+        return decorator.bind(this);
       }
-      return this[name];
+      return decorator;
     }
     function decorateConstructor(konstructor, name, fn, dependencies) {
       const instance = konstructor.prototype;
@@ -11453,7 +11530,7 @@ var require_reply = __commonJS({
       },
       mediaType: {
         get() {
-          const contentTypeHeader = this[kReplyHeaders]["content-type"];
+          const contentTypeHeader = this.getHeader("content-type");
           return ContentType.from(contentTypeHeader).mediaType;
         }
       },
@@ -11601,6 +11678,8 @@ var require_reply = __commonJS({
         } else {
           this[kReplyHeaders][key].push(value);
         }
+      } else if (key === "set-cookie" && Array.isArray(value)) {
+        this[kReplyHeaders][key] = value.slice();
       } else {
         this[kReplyHeaders][key] = value;
       }
@@ -12023,7 +12102,6 @@ var require_reply = __commonJS({
     function sendStream(payload, res, reply) {
       let sourceOpen = true;
       let errorLogged = false;
-      sendStreamTrailer(payload, res, reply);
       eos(payload, { readable: true, writable: false }, function(err) {
         sourceOpen = false;
         if (err != null) {
@@ -12036,6 +12114,10 @@ var require_reply = __commonJS({
           } else {
             onErrorHook(reply, err);
           }
+          return;
+        }
+        if (reply[kReplyTrailers] !== null) {
+          sendTrailer(null, res, reply);
         }
       });
       eos(res, function(err) {
@@ -12062,7 +12144,11 @@ var require_reply = __commonJS({
       } else {
         reply.log.warn("response will send, but you shouldn't use res.writeHead in stream mode");
       }
-      payload.pipe(res);
+      if (reply[kReplyTrailers] !== null) {
+        payload.pipe(res, { end: false });
+      } else {
+        payload.pipe(res);
+      }
     }
     function sendTrailer(payload, res, reply) {
       if (reply[kReplyTrailers] === null) {
@@ -12100,10 +12186,6 @@ var require_reply = __commonJS({
         }
       }
       if (skipped) res.end(null, null, null);
-    }
-    function sendStreamTrailer(payload, res, reply) {
-      if (reply[kReplyTrailers] === null) return;
-      payload.on("end", () => sendTrailer(null, res, reply));
     }
     function onErrorHook(reply, error, cb) {
       if (reply[kRouteContext].onError !== null && !reply[kReplyNextErrorHandler]) {
@@ -13277,6 +13359,7 @@ var require_request = __commonJS({
     var { FST_ERR_REQ_INVALID_VALIDATION_INVOCATION, FST_ERR_DEC_UNDECLARED } = require_errors2();
     var decorators = require_decorate();
     var ContentType = require_content_type();
+    var PORT_REGEX = /(?<port>:\d+)$/;
     var HTTP_PART_SYMBOL_MAP = {
       body: kSchemaBody,
       headers: kSchemaHeaders,
@@ -13484,8 +13567,7 @@ var require_request = __commonJS({
       },
       port: {
         get() {
-          const portReg = /(?<port>:\d+)$/;
-          const matches = portReg.exec(this.host);
+          const matches = PORT_REGEX.exec(this.host);
           if (matches === null || matches[1] === void 0) {
             return null;
           }
@@ -13969,7 +14051,13 @@ var require_content_type_parser = __commonJS({
         );
         return;
       }
-      const result = parser.fn(request, request[kRequestPayloadStream], done);
+      let result;
+      try {
+        result = parser.fn(request, request[kRequestPayloadStream], done);
+      } catch (error) {
+        done(error, void 0);
+        return;
+      }
       if (result && typeof result.then === "function") {
         result.then((body) => {
           done(null, body);
@@ -13996,17 +14084,17 @@ var require_content_type_parser = __commonJS({
         return;
       }
       let receivedLength = 0;
-      let body = asString ? "" : [];
+      const chunks = [];
       const payload = request[kRequestPayloadStream] || request.raw;
-      if (asString) {
-        payload.setEncoding("utf8");
-      }
       payload.on("data", onData);
       payload.on("end", onEnd);
       payload.on("error", onEnd);
       payload.resume();
       function onData(chunk) {
-        receivedLength += asString ? Buffer.byteLength(chunk) : chunk.length;
+        if (typeof chunk === "string") {
+          chunk = Buffer.from(chunk);
+        }
+        receivedLength += chunk.length;
         const { receivedEncodedLength = 0 } = payload;
         if (receivedLength > limit || receivedEncodedLength > limit) {
           payload.removeListener("data", onData);
@@ -14015,11 +14103,7 @@ var require_content_type_parser = __commonJS({
           done(new FST_ERR_CTP_BODY_TOO_LARGE(), void 0);
           return;
         }
-        if (asString) {
-          body += chunk;
-        } else {
-          body.push(chunk);
-        }
+        chunks.push(chunk);
       }
       function onEnd(err) {
         payload.removeListener("data", onData);
@@ -14036,10 +14120,19 @@ var require_content_type_parser = __commonJS({
           done(new FST_ERR_CTP_INVALID_CONTENT_LENGTH(), void 0);
           return;
         }
-        if (!asString) {
-          body = Buffer.concat(body);
+        let body;
+        if (asString) {
+          body = chunks.length === 1 ? chunks[0].toString("utf8") : Buffer.concat(chunks, receivedLength).toString("utf8");
+        } else {
+          body = Buffer.concat(chunks, receivedLength);
         }
-        const result = parser.fn(request, body, done);
+        let result;
+        try {
+          result = parser.fn(request, body, done);
+        } catch (error) {
+          done(error, void 0);
+          return;
+        }
         if (result && typeof result.then === "function") {
           result.then((body2) => {
             done(null, body2);
@@ -17442,6 +17535,37 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
+    function removeDotSegmentsRelative(path) {
+      if (path === "" || path[0] === "/") {
+        return removeDotSegments(path);
+      }
+      const segments = path.split("/");
+      const last = segments.length - 1;
+      const output = [];
+      let trailingDirectory = false;
+      for (let i = 0; i <= last; i++) {
+        const segment = segments[i];
+        if (segment === "." || segment === "..") {
+          if (segment === "..") {
+            if (output.length !== 0 && output[output.length - 1] !== "..") {
+              output.pop();
+            } else {
+              output.push("..");
+            }
+          }
+          trailingDirectory = i === last;
+        } else {
+          output.push(segment);
+        }
+      }
+      if (trailingDirectory && output[output.length - 1] !== "..") {
+        output.push("");
+      }
+      if (output.length === 0 || output[0] === "" || output[0].includes(":")) {
+        output.unshift(".");
+      }
+      return output.join("/");
+    }
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
@@ -17702,6 +17826,7 @@ var require_utils = __commonJS({
       encodeFragment,
       escapePreservingEscapes,
       removeDotSegments,
+      removeDotSegmentsRelative,
       isIPv4,
       isUUID,
       normalizeIPv6,
@@ -17925,16 +18050,18 @@ var require_schemes = __commonJS({
 var require_fast_uri = __commonJS({
   "node_modules/ajv/node_modules/fast-uri/index.js"(exports, module) {
     "use strict";
-    var { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, serializePathEncoding, normalizeQueryFragmentEncoding, encodeQuery, encodeFragment, reescapeHostDelimiters, isIPv4, nonSimpleDomain } = require_utils();
+    var { normalizeIPv6, removeDotSegments, removeDotSegmentsRelative, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, serializePathEncoding, normalizeQueryFragmentEncoding, encodeQuery, encodeFragment, reescapeHostDelimiters, isIPv4, nonSimpleDomain } = require_utils();
     var { SCHEMES, getSchemeHandler } = require_schemes();
     var VALID_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*$/u;
     var MALFORMED_SCHEME_ERROR = "URI scheme is malformed.";
-    function decodeValidScheme(scheme) {
-      const decodedScheme = unescape(String(scheme));
-      if (!VALID_SCHEME.test(decodedScheme)) {
+    var MALFORMED_HOST_ERROR = "URI host is malformed.";
+    var FORBIDDEN_DOMAIN_HOST_CHARACTER = /[\0-\x20"#/:<>?@[\\\]^`{|}\x7F]/u;
+    function validateScheme(scheme) {
+      const stringScheme = String(scheme);
+      if (!VALID_SCHEME.test(stringScheme)) {
         throw new TypeError(MALFORMED_SCHEME_ERROR);
       }
-      return decodedScheme;
+      return stringScheme;
     }
     function normalize(uri, options) {
       if (typeof uri === "string") {
@@ -17971,6 +18098,9 @@ var require_fast_uri = __commonJS({
       const resolvedSchemeHandler = getSchemeHandler(options && options.scheme || resolved.scheme);
       const resolvedHost = resolved.host;
       const resolvedHostIsIP = resolvedHost !== void 0 && resolvedHost !== "" && (isIPv4(resolvedHost) || normalizeIPv6(resolvedHost).isIPV6);
+      if (hasForbiddenDomainHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP)) {
+        throw new Error(MALFORMED_HOST_ERROR);
+      }
       canonicalizeHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP);
       const encodedASCIIHost = resolvedHost && resolvedHost.indexOf("%") !== -1 && !new RegExp("\\P{ASCII}", "u").test(resolvedHost);
       if (resolved.error && !encodedASCIIHost) {
@@ -18012,14 +18142,15 @@ var require_fast_uri = __commonJS({
             if (relative.path[0] === "/") {
               target.path = removeDotSegments(relative.path);
             } else {
-              if ((base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0) && !base.path) {
+              const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
+              if (baseHasAuthority && !base.path) {
                 target.path = "/" + relative.path;
               } else if (!base.path) {
                 target.path = relative.path;
               } else {
                 target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative.path;
               }
-              target.path = removeDotSegments(target.path);
+              target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
             target.query = relative.query;
           }
@@ -18057,12 +18188,13 @@ var require_fast_uri = __commonJS({
       const options = Object.assign({}, opts);
       const uriTokens = [];
       if (component.scheme) {
-        component.scheme = decodeValidScheme(component.scheme);
+        component.scheme = validateScheme(component.scheme);
       }
       const schemeHandler = getSchemeHandler(options.scheme || component.scheme);
       if (schemeHandler && schemeHandler.serialize) schemeHandler.serialize(component, options);
       const hasAuthority = component.userinfo !== void 0 || component.host !== void 0 || component.port !== void 0;
-      const pathNoScheme = !options.skipEscape && component.scheme === void 0 && !hasAuthority;
+      const schemelessReference = (component.scheme === void 0 || options.reference === "suffix") && !hasAuthority;
+      const pathNoScheme = !options.skipEscape && schemelessReference;
       if (component.path !== void 0) {
         if (!options.skipEscape) {
           component.path = serializePathEncoding(component.path, pathNoScheme);
@@ -18071,7 +18203,7 @@ var require_fast_uri = __commonJS({
         }
       }
       if (options.reference !== "suffix" && component.scheme) {
-        component.scheme = decodeValidScheme(component.scheme);
+        component.scheme = validateScheme(component.scheme);
         uriTokens.push(component.scheme, ":");
       }
       const authority = recomposeAuthority(component);
@@ -18087,9 +18219,9 @@ var require_fast_uri = __commonJS({
       if (component.path !== void 0) {
         let s = component.path;
         if (!options.absolutePath && (!schemeHandler || !schemeHandler.absolutePath)) {
-          s = removeDotSegments(s);
+          s = schemelessReference && s[0] !== "/" ? removeDotSegmentsRelative(s) : removeDotSegments(s);
         }
-        if (pathNoScheme) {
+        if (schemelessReference) {
           s = serializePathEncoding(s, true);
         }
         if (authority === void 0 && s[0] === "/" && s[1] === "/") {
@@ -18136,15 +18268,33 @@ var require_fast_uri = __commonJS({
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
     function canonicalizeHost(parsed, options, schemeHandler, isIP) {
+      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
+        parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+        return true;
+      }
       if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+        let url;
         try {
-          parsed.host = new URL("http://" + parsed.host).hostname;
+          url = new URL("http://" + parsed.host);
         } catch (e) {
           parsed.error = parsed.error || "Host's domain name can not be converted to ASCII: " + e;
           return true;
         }
+        if (!isHostOnlyURL(url)) {
+          parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+          return true;
+        }
+        parsed.host = url.hostname;
       }
       return false;
+    }
+    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+      return Boolean(
+        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+      );
+    }
+    function isHostOnlyURL(url) {
+      return url.username === "" && url.password === "" && url.port === "" && url.pathname === "/" && url.search === "" && url.hash === "" && url.hostname !== "";
     }
     function parseWithStatus(uri, opts) {
       const options = Object.assign({}, opts);
@@ -18200,9 +18350,8 @@ var require_fast_uri = __commonJS({
         parsed.query = matches[7];
         parsed.fragment = matches[8];
         if (parsed.scheme !== void 0) {
-          const decodedScheme = unescape(parsed.scheme);
-          if (VALID_SCHEME.test(decodedScheme)) {
-            parsed.scheme = decodedScheme.toLowerCase();
+          if (VALID_SCHEME.test(parsed.scheme)) {
+            parsed.scheme = parsed.scheme.toLowerCase();
           } else {
             parsed.error = parsed.error || MALFORMED_SCHEME_ERROR;
             malformedScheme = true;
@@ -18230,7 +18379,7 @@ var require_fast_uri = __commonJS({
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
             parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
-              parsed.error = parsed.error || "URI host is malformed.";
+              parsed.error = parsed.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
@@ -18258,7 +18407,7 @@ var require_fast_uri = __commonJS({
           if (!isIP) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = reescapeHostDelimiters(host, isIP);
+          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -22689,11 +22838,42 @@ var require_utils2 = __commonJS({
     var isUUID = RegExp.prototype.test.bind(/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu);
     var isIPv4 = RegExp.prototype.test.bind(/^(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]\d|\d)$/u);
     var isPort = RegExp.prototype.test.bind(/^\d*$/u);
-    var isHexPair = RegExp.prototype.test.bind(/^[\da-f]{2}$/iu);
     var isUnreserved = RegExp.prototype.test.bind(/^[\da-z\-._~]$/iu);
     var isPathCharacter = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:@/]$/u);
     var isQueryFragmentCharacter = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:@/?]$/u);
     var isUserinfoCharacter = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:]$/u);
+    var isRegNameCharacter = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=]$/u);
+    var isLiteralRegName = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=]*$/u);
+    var isZoneCharacter = RegExp.prototype.test.bind(/^[A-Za-z\d\-._~]$/);
+    var isLiteralPath = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:@/]*$/u);
+    var isLiteralQueryFragment = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:@/?]*$/u);
+    var isLiteralUserinfo = RegExp.prototype.test.bind(/^[A-Za-z0-9\-._~!$&'()*+,;=:]*$/u);
+    var HEX_DIGIT_TABLE = new Uint8Array(128);
+    var HEX_DIGIT_VALUE = new Uint8Array(128);
+    var HEX_UPPER_CHARS = new Array(128);
+    var UNRESERVED_TABLE = new Uint8Array(128);
+    var ZONE_TABLE = new Uint8Array(128);
+    var PATH_TABLE = new Uint8Array(128);
+    var QUERY_FRAGMENT_TABLE = new Uint8Array(128);
+    var USERINFO_TABLE = new Uint8Array(128);
+    var REG_NAME_TABLE = new Uint8Array(128);
+    {
+      const HEX = /^[0-9A-Fa-f]$/;
+      for (let i = 0; i < 128; i++) {
+        const ch = String.fromCharCode(i);
+        if (HEX.test(ch)) {
+          HEX_DIGIT_TABLE[i] = 1;
+          HEX_DIGIT_VALUE[i] = parseInt(ch, 16);
+          HEX_UPPER_CHARS[i] = ch.toUpperCase();
+        }
+        UNRESERVED_TABLE[i] = isUnreserved(ch) ? 1 : 0;
+        ZONE_TABLE[i] = isZoneCharacter(ch) ? 1 : 0;
+        PATH_TABLE[i] = isPathCharacter(ch) ? 1 : 0;
+        QUERY_FRAGMENT_TABLE[i] = isQueryFragmentCharacter(ch) ? 1 : 0;
+        USERINFO_TABLE[i] = isUserinfoCharacter(ch) ? 1 : 0;
+        REG_NAME_TABLE[i] = isRegNameCharacter(ch) ? 1 : 0;
+      }
+    }
     function stringArrayToHexStripped(input) {
       let acc = "";
       let code = 0;
@@ -22720,20 +22900,30 @@ var require_utils2 = __commonJS({
     }
     var isHextet = RegExp.prototype.test.bind(/^[\dA-Fa-f]{1,4}$/);
     var isIPvFuture = RegExp.prototype.test.bind(/^[vV][\dA-Fa-f]+\.[A-Za-z\d\-._~!$&'()*+,;=:]+$/);
-    var isZoneCharacter = RegExp.prototype.test.bind(/^[A-Za-z\d\-._~]$/);
     var nonSimpleDomain = RegExp.prototype.test.bind(/[^!"$&'()*+,\-.;=_`a-z{}~]/u);
     var nonSimpleDomainChars = RegExp.prototype.test.bind(/[^\d!"$&'()*+,\-.;=_`a-z{}~]/u);
-    var numericLastLabel = RegExp.prototype.test.bind(/(?:^|\.)\d+$/u);
+    var numericLastLabel = RegExp.prototype.test.bind(/(?:^|\.)(?:\d+|0x[\da-f]*)\.?$/iu);
+    var isAscii = RegExp.prototype.test.bind(/^[\u0020-\u007E]*$/u);
     function nonSimpleMailtoDomain(domain) {
       return nonSimpleDomainChars(domain) || numericLastLabel(domain);
+    }
+    function fastLowerAsciiHost(host) {
+      if (host.length === 0 || numericLastLabel(host) || !isAscii(host)) return void 0;
+      const hostLower = host.toLowerCase();
+      return nonSimpleDomainChars(hostLower) ? void 0 : hostLower;
     }
     function isZoneIdentifier(zone) {
       if (zone.length === 0) return false;
       for (let i = 0; i < zone.length; i++) {
-        if (isZoneCharacter(zone[i])) continue;
-        if (zone[i] === "%" && i + 2 < zone.length && isHexPair(zone.slice(i + 1, i + 3))) {
-          i += 2;
-          continue;
+        const code = zone.charCodeAt(i);
+        if (code < 128 && ZONE_TABLE[code] === 1) continue;
+        if (code === 37 && i + 2 < zone.length) {
+          const h1 = zone.charCodeAt(i + 1);
+          const h2 = zone.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            i += 2;
+            continue;
+          }
         }
         return false;
       }
@@ -22831,6 +23021,9 @@ var require_utils2 = __commonJS({
       return ind;
     }
     function removeDotSegments(path) {
+      if (path.indexOf(".") === -1) {
+        return path;
+      }
       let input = path;
       const output = [];
       let nextSlash = -1;
@@ -22905,13 +23098,46 @@ var require_utils2 = __commonJS({
       }
       return output.join("");
     }
-    var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
-    var HOST_DELIM_RE = /[@/?#:]/g;
-    var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
-      const re = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
-      re.lastIndex = 0;
-      return host.replace(re, (ch) => HOST_DELIMS[ch]);
+    function removeDotSegmentsRelative(path) {
+      if (path === "" || path[0] === "/") {
+        return removeDotSegments(path);
+      }
+      const segments = path.split("/");
+      const last = segments.length - 1;
+      const output = [];
+      let trailingDirectory = false;
+      for (let i = 0; i <= last; i++) {
+        const segment = segments[i];
+        if (segment === "." || segment === "..") {
+          if (segment === "..") {
+            if (output.length !== 0 && output[output.length - 1] !== "..") {
+              output.pop();
+            } else {
+              output.push("..");
+            }
+          }
+          trailingDirectory = i === last;
+        } else {
+          output.push(segment);
+        }
+      }
+      if (trailingDirectory && output[output.length - 1] !== "..") {
+        output.push("");
+      }
+      if (output.length === 0 || output[0] === "" || output[0].includes(":")) {
+        output.unshift(".");
+      }
+      return output.join("/");
+    }
+    var IP_HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23" };
+    var IP_HOST_DELIM_RE = /[@/?#]/g;
+    function encodeHost(host, isIP, allowNonAscii = false) {
+      if (!isIP) {
+        if (isLiteralRegName(host)) return host;
+        return encodeComponent(host, REG_NAME_TABLE, allowNonAscii);
+      }
+      IP_HOST_DELIM_RE.lastIndex = 0;
+      return host.replace(IP_HOST_DELIM_RE, (ch) => IP_HOST_DELIMS[ch]);
     }
     function normalizePercentEncoding(input, decodeUnreserved = false) {
       if (input.indexOf("%") === -1) {
@@ -22919,16 +23145,20 @@ var require_utils2 = __commonJS({
       }
       let output = "";
       for (let i = 0; i < input.length; i++) {
-        if (input[i] === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            const normalizedHex = hex.toUpperCase();
-            const decoded = String.fromCharCode(parseInt(normalizedHex, 16));
-            if (decodeUnreserved && isUnreserved(decoded)) {
-              output += decoded;
-            } else {
-              output += "%" + normalizedHex;
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            if (decodeUnreserved) {
+              const value = HEX_DIGIT_VALUE[h1] * 16 + HEX_DIGIT_VALUE[h2];
+              if (value < 128 && UNRESERVED_TABLE[value] === 1) {
+                output += String.fromCharCode(value);
+                i += 2;
+                continue;
+              }
             }
+            output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             i += 2;
             continue;
           }
@@ -22957,185 +23187,193 @@ var require_utils2 = __commonJS({
       return BYTE_HEX[240 | cp >> 18] + BYTE_HEX[128 | cp >> 12 & 63] + BYTE_HEX[128 | cp >> 6 & 63] + BYTE_HEX[128 | cp & 63];
     }
     function normalizePathEncoding(input) {
+      if (isLiteralPath(input)) {
+        return input;
+      }
       let output = "";
       for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (ch === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            const normalizedHex = hex.toUpperCase();
-            const decoded = String.fromCharCode(parseInt(normalizedHex, 16));
-            if (decoded !== "." && isUnreserved(decoded)) {
-              output += decoded;
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            const value = HEX_DIGIT_VALUE[h1] * 16 + HEX_DIGIT_VALUE[h2];
+            if (value !== 46 && value < 128 && UNRESERVED_TABLE[value] === 1) {
+              output += String.fromCharCode(value);
             } else {
-              output += "%" + normalizedHex;
+              output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             }
             i += 2;
             continue;
           }
         }
-        if (isPathCharacter(ch)) {
-          output += ch;
-        } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
-            const low = input.charCodeAt(i + 1);
-            if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
-              i++;
-            } else {
-              output += percentEncodeNonAscii(65533);
-            }
+        if (code < 128) {
+          if (PATH_TABLE[code] === 1) {
+            output += input[i];
+          } else {
+            output += isEscapeSafe(code) ? input[i] : BYTE_HEX[code];
+          }
+        } else if (code < 55296 || code > 57343) {
+          output += percentEncodeNonAscii(code);
+        } else if (code <= 56319 && i + 1 < input.length) {
+          const low = input.charCodeAt(i + 1);
+          if (low >= 56320 && low <= 57343) {
+            output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+            i++;
           } else {
             output += percentEncodeNonAscii(65533);
           }
+        } else {
+          output += percentEncodeNonAscii(65533);
         }
       }
       return output;
     }
     function serializePathEncoding(input, pathNoScheme = false) {
+      if (!pathNoScheme && isLiteralPath(input)) {
+        return input;
+      }
       let output = "";
       let firstSegment = pathNoScheme && input[0] !== "/";
       for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (ch === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            output += "%" + hex.toUpperCase();
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             i += 2;
             continue;
           }
         }
-        if (ch === "/") {
-          firstSegment = false;
-        }
-        if (isPathCharacter(ch) && (ch !== ":" || !firstSegment)) {
-          output += ch;
-        } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
+        if (code === 47) firstSegment = false;
+        if (code < 128) {
+          if (PATH_TABLE[code] === 1 && (code !== 58 || !firstSegment)) {
+            output += input[i];
+          } else {
             output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
-            const low = input.charCodeAt(i + 1);
-            if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
-              i++;
-            } else {
-              output += percentEncodeNonAscii(65533);
-            }
+          }
+        } else if (code < 55296 || code > 57343) {
+          output += percentEncodeNonAscii(code);
+        } else if (code <= 56319 && i + 1 < input.length) {
+          const low = input.charCodeAt(i + 1);
+          if (low >= 56320 && low <= 57343) {
+            output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+            i++;
           } else {
             output += percentEncodeNonAscii(65533);
           }
+        } else {
+          output += percentEncodeNonAscii(65533);
         }
       }
       return output;
     }
     function normalizeQueryFragmentEncoding(input) {
+      if (isLiteralQueryFragment(input)) {
+        return input;
+      }
       let output = "";
       for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (ch === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            const normalizedHex = hex.toUpperCase();
-            const decoded = String.fromCharCode(parseInt(normalizedHex, 16));
-            if (isUnreserved(decoded)) {
-              output += decoded;
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            const value = HEX_DIGIT_VALUE[h1] * 16 + HEX_DIGIT_VALUE[h2];
+            if (value < 128 && UNRESERVED_TABLE[value] === 1) {
+              output += String.fromCharCode(value);
             } else {
-              output += "%" + normalizedHex;
+              output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             }
             i += 2;
             continue;
           }
         }
-        if (isQueryFragmentCharacter(ch)) {
-          output += ch;
-        } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
-            const low = input.charCodeAt(i + 1);
-            if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
-              i++;
-            } else {
-              output += percentEncodeNonAscii(65533);
-            }
+        if (code < 128) {
+          if (QUERY_FRAGMENT_TABLE[code] === 1) {
+            output += input[i];
+          } else {
+            output += isEscapeSafe(code) ? input[i] : BYTE_HEX[code];
+          }
+        } else if (code < 55296 || code > 57343) {
+          output += percentEncodeNonAscii(code);
+        } else if (code <= 56319 && i + 1 < input.length) {
+          const low = input.charCodeAt(i + 1);
+          if (low >= 56320 && low <= 57343) {
+            output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+            i++;
           } else {
             output += percentEncodeNonAscii(65533);
           }
+        } else {
+          output += percentEncodeNonAscii(65533);
         }
       }
       return output;
     }
-    function encodeComponent(input, isAllowed) {
+    function encodeComponent(input, table, allowNonAscii = false) {
       let output = "";
       for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (ch === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            output += "%" + hex.toUpperCase();
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             i += 2;
             continue;
           }
         }
-        if (isAllowed(ch)) {
-          output += ch;
-        } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
-            const low = input.charCodeAt(i + 1);
-            if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
-              i++;
-            } else {
-              output += percentEncodeNonAscii(65533);
-            }
+        if (code < 128) {
+          if (table[code] === 1) {
+            output += input[i];
           } else {
-            output += percentEncodeNonAscii(65533);
+            output += BYTE_HEX[code];
           }
+        } else if (code < 55296 || code > 57343) {
+          output += allowNonAscii ? input[i] : percentEncodeNonAscii(code);
+        } else if (code <= 56319 && i + 1 < input.length) {
+          const low = input.charCodeAt(i + 1);
+          if (low >= 56320 && low <= 57343) {
+            output += allowNonAscii ? input[i] + input[i + 1] : percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+            i++;
+          } else {
+            output += allowNonAscii ? "\uFFFD" : percentEncodeNonAscii(65533);
+          }
+        } else {
+          output += allowNonAscii ? "\uFFFD" : percentEncodeNonAscii(65533);
         }
       }
       return output;
     }
     function encodeUserinfo(input) {
-      return encodeComponent(input, isUserinfoCharacter);
+      if (isLiteralUserinfo(input)) return input;
+      return encodeComponent(input, USERINFO_TABLE);
     }
     function encodeQuery(input) {
-      return encodeComponent(input, isQueryFragmentCharacter);
+      if (isLiteralQueryFragment(input)) return input;
+      return encodeComponent(input, QUERY_FRAGMENT_TABLE);
     }
     function encodeFragment(input) {
-      return encodeComponent(input, isQueryFragmentCharacter);
+      if (isLiteralQueryFragment(input)) return input;
+      return encodeComponent(input, QUERY_FRAGMENT_TABLE);
     }
     function escapePreservingEscapes(input) {
       let output = "";
       for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (ch === "%" && i + 2 < input.length) {
-          const hex = input.slice(i + 1, i + 3);
-          if (isHexPair(hex)) {
-            output += "%" + hex.toUpperCase();
+        const code = input.charCodeAt(i);
+        if (code === 37 && i + 2 < input.length) {
+          const h1 = input.charCodeAt(i + 1);
+          const h2 = input.charCodeAt(i + 2);
+          if (h1 < 128 && h2 < 128 && HEX_DIGIT_TABLE[h1] === 1 && HEX_DIGIT_TABLE[h2] === 1) {
+            output += "%" + HEX_UPPER_CHARS[h1] + HEX_UPPER_CHARS[h2];
             i += 2;
             continue;
           }
         }
-        const code = input.charCodeAt(i);
         if (code < 128) {
-          output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
+          output += isEscapeSafe(code) ? input[i] : BYTE_HEX[code];
         } else if (code < 55296 || code > 57343) {
           output += percentEncodeNonAscii(code);
         } else if (code <= 56319 && i + 1 < input.length) {
@@ -23166,7 +23404,7 @@ var require_utils2 = __commonJS({
       }
       return void 0;
     }
-    function recomposeAuthority(component) {
+    function recomposeAuthority(component, allowNonAscii = false) {
       const uriTokens = [];
       if (component.userinfo !== void 0) {
         uriTokens.push(encodeUserinfo(component.userinfo));
@@ -23187,7 +23425,7 @@ var require_utils2 = __commonJS({
             if (ipV6res.isIPV6 === true || ipV6res.isIPVFuture === true) {
               host = `[${ipV6res.escapedHost}]`;
             } else {
-              host = reescapeHostDelimiters(host, false);
+              host = encodeHost(host, false, allowNonAscii);
             }
           }
         }
@@ -23208,8 +23446,9 @@ var require_utils2 = __commonJS({
       percentEncodeNonAscii,
       nonSimpleDomain,
       nonSimpleMailtoDomain,
+      fastLowerAsciiHost,
       recomposeAuthority,
-      reescapeHostDelimiters,
+      encodeHost,
       normalizePercentEncoding,
       normalizePathEncoding,
       serializePathEncoding,
@@ -23219,6 +23458,7 @@ var require_utils2 = __commonJS({
       encodeFragment,
       escapePreservingEscapes,
       removeDotSegments,
+      removeDotSegmentsRelative,
       isIPv4,
       isUUID,
       normalizeIPv6,
@@ -23279,6 +23519,9 @@ var require_schemes2 = __commonJS({
       return component;
     }
     function wsParse(wsComponent) {
+      if (!wsComponent.host) {
+        wsComponent.error = wsComponent.error || "WebSocket URIs must have a host.";
+      }
       wsComponent.secure = wsIsSecure(wsComponent);
       wsComponent.resourceName = (wsComponent.path || "/") + (wsComponent.query ? "?" + wsComponent.query : "");
       wsComponent.path = void 0;
@@ -23397,7 +23640,10 @@ var require_schemes2 = __commonJS({
         scheme: "urn",
         parse: urnParse,
         serialize: urnSerialize,
-        skipNormalize: true
+        skipNormalize: true,
+        // The NSS is opaque to generic URI path processing. In particular, RFC 2141
+        // and RFC 8141 do not treat slash-delimited dot segments as equivalent.
+        absolutePath: true
       }
     );
     var urnuuid = (
@@ -23690,16 +23936,18 @@ var require_schemes2 = __commonJS({
 var require_fast_uri2 = __commonJS({
   "node_modules/fast-uri/index.js"(exports, module) {
     "use strict";
-    var { normalizeIPv6, removeDotSegments, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, serializePathEncoding, normalizeQueryFragmentEncoding, encodeQuery, encodeFragment, reescapeHostDelimiters, isIPv4, nonSimpleDomain } = require_utils2();
+    var { normalizeIPv6, removeDotSegments, removeDotSegmentsRelative, recomposeAuthority, normalizePercentEncoding, normalizePathEncoding, serializePathEncoding, normalizeQueryFragmentEncoding, encodeQuery, encodeFragment, encodeHost, isIPv4, nonSimpleDomain, fastLowerAsciiHost } = require_utils2();
     var { SCHEMES, getSchemeHandler } = require_schemes2();
     var VALID_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*$/u;
     var MALFORMED_SCHEME_ERROR = "URI scheme is malformed.";
-    function decodeValidScheme(scheme) {
-      const decodedScheme = unescape(String(scheme));
-      if (!VALID_SCHEME.test(decodedScheme)) {
+    var MALFORMED_HOST_ERROR = "URI host is malformed.";
+    var FORBIDDEN_DOMAIN_HOST_CHARACTER = /[\0-\x20"#/:<>?@[\\\]^`{|}\x7F]/u;
+    function validateScheme(scheme) {
+      const stringScheme = String(scheme);
+      if (!VALID_SCHEME.test(stringScheme)) {
         throw new TypeError(MALFORMED_SCHEME_ERROR);
       }
-      return decodedScheme;
+      return stringScheme;
     }
     function normalize(uri, options) {
       if (typeof uri === "string") {
@@ -23716,6 +23964,7 @@ var require_fast_uri2 = __commonJS({
       const {
         parsed: baseParsed,
         malformedAuthorityOrPort: baseMalformed,
+        malformedReferenceEdge: baseMalformedReferenceEdge,
         malformedPercentEncoding: baseMalformedPercentEncoding,
         malformedSchemeSpecific: baseMalformedSchemeSpecific,
         malformedHost: baseMalformedHost,
@@ -23724,24 +23973,39 @@ var require_fast_uri2 = __commonJS({
       const {
         parsed: relativeParsed,
         malformedAuthorityOrPort: relativeMalformed,
+        malformedReferenceEdge: relativeMalformedReferenceEdge,
         malformedPercentEncoding: relativeMalformedPercentEncoding,
         malformedSchemeSpecific: relativeMalformedSchemeSpecific,
         malformedHost: relativeMalformedHost,
         malformedScheme: relativeMalformedScheme
       } = parseWithStatus(relativeURI, schemelessOptions);
-      if (baseMalformed || relativeMalformed || baseMalformedPercentEncoding || relativeMalformedPercentEncoding || baseMalformedSchemeSpecific || relativeMalformedSchemeSpecific || baseMalformedHost || relativeMalformedHost || baseMalformedScheme || relativeMalformedScheme) {
+      if (baseMalformed || relativeMalformed || baseMalformedReferenceEdge || relativeMalformedReferenceEdge || baseMalformedPercentEncoding || relativeMalformedPercentEncoding || baseMalformedSchemeSpecific || relativeMalformedSchemeSpecific || baseMalformedHost || relativeMalformedHost || baseMalformedScheme || relativeMalformedScheme) {
         throw new Error(baseParsed.error || relativeParsed.error || "URI is malformed.");
       }
       const resolved = resolveComponent(baseParsed, relativeParsed, schemelessOptions, true);
       const resolvedSchemeHandler = getSchemeHandler(options && options.scheme || resolved.scheme);
       const resolvedHost = resolved.host;
+      if (!resolvedHost) {
+        if (resolved.scheme === "http" || resolved.scheme === "https") {
+          throw new Error("HTTP URIs must have a host.");
+        }
+        if (resolved.scheme === "ws" || resolved.scheme === "wss") {
+          throw new Error("WebSocket URIs must have a host.");
+        }
+      }
       const resolvedHostIsIP = resolvedHost !== void 0 && resolvedHost !== "" && (isIPv4(resolvedHost) || normalizeIPv6(resolvedHost).isIPV6);
+      if (hasForbiddenDomainHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP)) {
+        throw new Error(MALFORMED_HOST_ERROR);
+      }
       canonicalizeHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP);
       const encodedASCIIHost = resolvedHost && resolvedHost.indexOf("%") !== -1 && !new RegExp("\\P{ASCII}", "u").test(resolvedHost);
       if (resolved.error && !encodedASCIIHost) {
         throw new Error(resolved.error);
       }
       schemelessOptions.skipEscape = true;
+      if (resolvedSchemeHandler && resolvedSchemeHandler.absolutePath) {
+        schemelessOptions.absolutePath = true;
+      }
       return serialize(resolved, schemelessOptions);
     }
     function copyHost(target, source) {
@@ -23762,7 +24026,8 @@ var require_fast_uri2 = __commonJS({
         target.userinfo = relative.userinfo;
         copyHost(target, relative);
         target.port = relative.port;
-        target.path = removeDotSegments(relative.path || "");
+        const relativeSchemeHandler = getSchemeHandler(relative.scheme);
+        target.path = relativeSchemeHandler && relativeSchemeHandler.absolutePath ? relative.path || "" : removeDotSegments(relative.path || "");
         target.query = relative.query;
       } else {
         if (relative.userinfo !== void 0 || relative.host !== void 0 || relative.port !== void 0) {
@@ -23783,14 +24048,15 @@ var require_fast_uri2 = __commonJS({
             if (relative.path[0] === "/") {
               target.path = removeDotSegments(relative.path);
             } else {
-              if ((base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0) && !base.path) {
+              const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
+              if (baseHasAuthority && !base.path) {
                 target.path = "/" + relative.path;
               } else if (!base.path) {
                 target.path = relative.path;
               } else {
                 target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative.path;
               }
-              target.path = removeDotSegments(target.path);
+              target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
             target.query = relative.query;
           }
@@ -23804,6 +24070,9 @@ var require_fast_uri2 = __commonJS({
       return target;
     }
     function equal(uriA, uriB, options) {
+      if (uriA === uriB) {
+        return normalizeComparableURI(uriA, options) !== void 0;
+      }
       const normalizedA = normalizeComparableURI(uriA, options);
       const normalizedB = normalizeComparableURI(uriB, options);
       return normalizedA !== void 0 && normalizedB !== void 0 && normalizedA === normalizedB;
@@ -23832,13 +24101,16 @@ var require_fast_uri2 = __commonJS({
       };
       const options = Object.assign({}, opts);
       const uriTokens = [];
+      let validatedScheme;
       if (component.scheme) {
-        component.scheme = decodeValidScheme(component.scheme);
+        component.scheme = validateScheme(component.scheme);
+        validatedScheme = component.scheme;
       }
       const schemeHandler = getSchemeHandler(options.scheme || component.scheme);
       if (schemeHandler && schemeHandler.serialize) schemeHandler.serialize(component, options);
       const hasAuthority = component.userinfo !== void 0 || component.host !== void 0 || component.port !== void 0;
-      const pathNoScheme = !options.skipEscape && component.scheme === void 0 && !hasAuthority;
+      const schemelessReference = (component.scheme === void 0 || options.reference === "suffix") && !hasAuthority;
+      const pathNoScheme = !options.skipEscape && schemelessReference;
       if (component.path !== void 0) {
         if (!options.skipEscape) {
           component.path = serializePathEncoding(component.path, pathNoScheme);
@@ -23847,10 +24119,13 @@ var require_fast_uri2 = __commonJS({
         }
       }
       if (options.reference !== "suffix" && component.scheme) {
-        component.scheme = decodeValidScheme(component.scheme);
+        if (component.scheme !== validatedScheme) {
+          component.scheme = validateScheme(component.scheme);
+        }
         uriTokens.push(component.scheme, ":");
       }
-      const authority = recomposeAuthority(component);
+      const allowNonAsciiHost = options.unicodeSupport === true || Boolean(schemeHandler && schemeHandler.unicodeSupport);
+      const authority = recomposeAuthority(component, allowNonAsciiHost);
       if (authority !== void 0) {
         if (options.reference !== "suffix") {
           uriTokens.push("//");
@@ -23863,9 +24138,9 @@ var require_fast_uri2 = __commonJS({
       if (component.path !== void 0) {
         let s = component.path;
         if (!options.absolutePath && (!schemeHandler || !schemeHandler.absolutePath)) {
-          s = removeDotSegments(s);
+          s = schemelessReference && s[0] !== "/" ? removeDotSegmentsRelative(s) : removeDotSegments(s);
         }
-        if (pathNoScheme) {
+        if (schemelessReference) {
           s = serializePathEncoding(s, true);
         }
         if (authority === void 0 && s[0] === "/" && s[1] === "/") {
@@ -23913,15 +24188,38 @@ var require_fast_uri2 = __commonJS({
     }
     function canonicalizeHost(parsed, options, schemeHandler, isIP) {
       const bracketedIPLiteral = parsed.host && parsed.host[0] === "[" && parsed.host[parsed.host.length - 1] === "]";
+      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
+        parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+        return true;
+      }
       if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && !bracketedIPLiteral && nonSimpleDomain(parsed.host)) {
+        const fastHost = fastLowerAsciiHost(parsed.host);
+        if (fastHost !== void 0) {
+          parsed.host = fastHost;
+          return false;
+        }
+        let url;
         try {
-          parsed.host = new URL("http://" + parsed.host).hostname;
+          url = new URL("http://" + parsed.host);
         } catch (e) {
           parsed.error = parsed.error || "Host's domain name can not be converted to ASCII: " + e;
           return true;
         }
+        if (!isHostOnlyURL(url)) {
+          parsed.error = parsed.error || MALFORMED_HOST_ERROR;
+          return true;
+        }
+        parsed.host = url.hostname;
       }
       return false;
+    }
+    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+      return Boolean(
+        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+      );
+    }
+    function isHostOnlyURL(url) {
+      return url.username === "" && url.password === "" && url.port === "" && url.pathname === "/" && url.search === "" && url.hash === "" && url.hostname !== "";
     }
     function parseWithStatus(uri, opts) {
       const options = Object.assign({}, opts);
@@ -23935,6 +24233,7 @@ var require_fast_uri2 = __commonJS({
         fragment: void 0
       };
       let malformedAuthorityOrPort = false;
+      const malformedReferenceEdge = uri.length !== 0 && (uri.charCodeAt(0) <= 32 || uri.charCodeAt(uri.length - 1) <= 32);
       let malformedPercentEncoding = false;
       let malformedSchemeSpecific = false;
       let malformedHost = false;
@@ -23967,6 +24266,9 @@ var require_fast_uri2 = __commonJS({
           }
         }
       }
+      if (malformedReferenceEdge) {
+        parsed.error = parsed.error || "URI must not contain leading or trailing C0 controls or spaces.";
+      }
       const matches = uri.match(URI_PARSE);
       if (matches) {
         parsed.scheme = matches[1];
@@ -23977,9 +24279,8 @@ var require_fast_uri2 = __commonJS({
         parsed.query = matches[7];
         parsed.fragment = matches[8];
         if (parsed.scheme !== void 0) {
-          const decodedScheme = unescape(parsed.scheme);
-          if (VALID_SCHEME.test(decodedScheme)) {
-            parsed.scheme = decodedScheme.toLowerCase();
+          if (VALID_SCHEME.test(parsed.scheme)) {
+            parsed.scheme = parsed.scheme.toLowerCase();
           } else {
             parsed.error = parsed.error || MALFORMED_SCHEME_ERROR;
             malformedScheme = true;
@@ -24010,7 +24311,7 @@ var require_fast_uri2 = __commonJS({
               parsed.ipv6Zone = parsed.host.slice(parsed.host.indexOf("%") + 1);
             }
             if (malformedIPLiteral) {
-              parsed.error = parsed.error || "URI host is malformed.";
+              parsed.error = parsed.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
@@ -24033,12 +24334,18 @@ var require_fast_uri2 = __commonJS({
         if (!malformedIPLiteral) {
           malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
         }
-        if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
-          if (!isIP) {
+        if (parsed.host !== void 0 && !malformedIPLiteral) {
+          let host = parsed.host;
+          if (uri.indexOf("%") !== -1 && !isIP) {
+            host = normalizePercentEncoding(host, true);
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = reescapeHostDelimiters(host, isIP);
+          if (options.scheme !== "null") {
+            const allowNonAsciiHost = options.unicodeSupport === true || Boolean(schemeHandler && schemeHandler.unicodeSupport);
+            parsed.host = encodeHost(host, isIP, allowNonAsciiHost);
+          } else {
+            parsed.host = host;
+          }
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -24060,7 +24367,7 @@ var require_fast_uri2 = __commonJS({
       } else {
         parsed.error = parsed.error || "URI can not be parsed.";
       }
-      return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
+      return { parsed, malformedAuthorityOrPort, malformedReferenceEdge, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
     function parse(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
@@ -24069,10 +24376,11 @@ var require_fast_uri2 = __commonJS({
       return normalizeStringWithStatus(uri, opts).normalized;
     }
     function normalizeStringWithStatus(uri, opts) {
-      const { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
+      const { parsed, malformedAuthorityOrPort, malformedReferenceEdge, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = parseWithStatus(uri, opts);
       return {
-        normalized: malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed, opts),
+        normalized: malformedAuthorityOrPort || malformedReferenceEdge || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? uri : serialize(parsed, opts),
         malformedAuthorityOrPort,
+        malformedReferenceEdge,
         malformedPercentEncoding,
         malformedSchemeSpecific,
         malformedHost,
@@ -24089,8 +24397,8 @@ var require_fast_uri2 = __commonJS({
       } catch {
         return void 0;
       }
-      const { normalized, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = normalizeStringWithStatus(value, opts);
-      return malformedAuthorityOrPort || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? void 0 : normalized;
+      const { normalized, malformedAuthorityOrPort, malformedReferenceEdge, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme } = normalizeStringWithStatus(value, opts);
+      return malformedAuthorityOrPort || malformedReferenceEdge || malformedPercentEncoding || malformedSchemeSpecific || malformedHost || malformedScheme ? void 0 : normalized;
     }
     var fastUri = {
       SCHEMES,
@@ -30955,7 +31263,7 @@ var require_types3 = __commonJS({
       types2[types2["REPETITION"] = 5] = "REPETITION";
       types2[types2["REFERENCE"] = 6] = "REFERENCE";
       types2[types2["CHAR"] = 7] = "CHAR";
-    })(types = exports.types || (exports.types = {}));
+    })(types || (exports.types = types = {}));
   }
 });
 
@@ -30973,9 +31281,13 @@ var require_types4 = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31027,13 +31339,20 @@ var require_sets = __commonJS({
       { type: types_1.types.CHAR, value: 8232 },
       { type: types_1.types.CHAR, value: 8233 }
     ];
-    exports.words = () => ({ type: types_1.types.SET, set: WORDS(), not: false });
-    exports.notWords = () => ({ type: types_1.types.SET, set: WORDS(), not: true });
-    exports.ints = () => ({ type: types_1.types.SET, set: INTS(), not: false });
-    exports.notInts = () => ({ type: types_1.types.SET, set: INTS(), not: true });
-    exports.whitespace = () => ({ type: types_1.types.SET, set: WHITESPACE(), not: false });
-    exports.notWhitespace = () => ({ type: types_1.types.SET, set: WHITESPACE(), not: true });
-    exports.anyChar = () => ({ type: types_1.types.SET, set: NOTANYCHAR(), not: true });
+    var words = () => ({ type: types_1.types.SET, set: WORDS(), not: false });
+    exports.words = words;
+    var notWords = () => ({ type: types_1.types.SET, set: WORDS(), not: true });
+    exports.notWords = notWords;
+    var ints = () => ({ type: types_1.types.SET, set: INTS(), not: false });
+    exports.ints = ints;
+    var notInts = () => ({ type: types_1.types.SET, set: INTS(), not: true });
+    exports.notInts = notInts;
+    var whitespace = () => ({ type: types_1.types.SET, set: WHITESPACE(), not: false });
+    exports.whitespace = whitespace;
+    var notWhitespace = () => ({ type: types_1.types.SET, set: WHITESPACE(), not: true });
+    exports.notWhitespace = notWhitespace;
+    var anyChar = () => ({ type: types_1.types.SET, set: NOTANYCHAR(), not: true });
+    exports.anyChar = anyChar;
   }
 });
 
@@ -31043,9 +31362,13 @@ var require_util2 = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31055,21 +31378,31 @@ var require_util2 = __commonJS({
     }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar = exports && exports.__importStar || function(mod) {
-      if (mod && mod.__esModule) return mod;
-      var result = {};
-      if (mod != null) {
-        for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
-      }
-      __setModuleDefault(result, mod);
-      return result;
-    };
+    var __importStar = exports && exports.__importStar || /* @__PURE__ */ (function() {
+      var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function(o2) {
+          var ar = [];
+          for (var k in o2) if (Object.prototype.hasOwnProperty.call(o2, k)) ar[ar.length] = k;
+          return ar;
+        };
+        return ownKeys(o);
+      };
+      return function(mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) {
+          for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        }
+        __setModuleDefault(result, mod);
+        return result;
+      };
+    })();
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.tokenizeClass = exports.strToChars = void 0;
     var types_1 = require_types4();
     var sets = __importStar(require_sets());
     var CTRL = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^ ?";
-    exports.strToChars = (str) => {
+    var strToChars = (str) => {
       const charsRegex = /(\[\\b\])|(\\)?\\(?:u([A-F0-9]{4})|x([A-F0-9]{2})|c([@A-Z[\\\]^?])|([0tnvfr]))/g;
       return str.replace(charsRegex, (s, b, lbs, a16, b16, dctrl, eslsh) => {
         if (lbs) {
@@ -31087,7 +31420,8 @@ var require_util2 = __commonJS({
         return /[[\]{}^$.|?*+()]/.test(c) ? `\\${c}` : c;
       });
     };
-    exports.tokenizeClass = (str, regexpStr) => {
+    exports.strToChars = strToChars;
+    var tokenizeClass = (str, regexpStr = "") => {
       var _a, _b, _c, _d, _e, _f, _g;
       let tokens = [], rs, c;
       const regexp = /\\(?:(w)|(d)|(s)|(W)|(D)|(S))|((?:(?:\\)(.)|([^\]\\]))-(((?:\\)])|(((?:\\)?([^\]])))))|(\])|(?:\\)?([^])/g;
@@ -31105,6 +31439,7 @@ var require_util2 = __commonJS({
       }
       throw new SyntaxError(`Invalid regular expression: /${regexpStr}/: Unterminated character class`);
     };
+    exports.tokenizeClass = tokenizeClass;
   }
 });
 
@@ -31114,9 +31449,13 @@ var require_tokenizer = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31126,15 +31465,25 @@ var require_tokenizer = __commonJS({
     }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar = exports && exports.__importStar || function(mod) {
-      if (mod && mod.__esModule) return mod;
-      var result = {};
-      if (mod != null) {
-        for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
-      }
-      __setModuleDefault(result, mod);
-      return result;
-    };
+    var __importStar = exports && exports.__importStar || /* @__PURE__ */ (function() {
+      var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function(o2) {
+          var ar = [];
+          for (var k in o2) if (Object.prototype.hasOwnProperty.call(o2, k)) ar[ar.length] = k;
+          return ar;
+        };
+        return ownKeys(o);
+      };
+      return function(mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) {
+          for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        }
+        __setModuleDefault(result, mod);
+        return result;
+      };
+    })();
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.tokenizer = void 0;
     var util = __importStar(require_util2());
@@ -31143,7 +31492,7 @@ var require_tokenizer = __commonJS({
     var captureGroupFirstChar = /^[a-zA-Z_$]$/i;
     var captureGroupChars = /^[a-zA-Z0-9_$]$/i;
     var digit = /\d/;
-    exports.tokenizer = (regexpStr) => {
+    var tokenizer = (regexpStr) => {
       let i = 0, c;
       let start = { type: types_1.types.ROOT, stack: [] };
       let lastGroup = start;
@@ -31259,9 +31608,6 @@ var require_tokenizer = __commonJS({
                   name += str[i];
                   i++;
                 }
-                if (!name) {
-                  throw new SyntaxError(`Invalid regular expression: /${regexpStr}/: Invalid capture group name, character '${str[i]}' after '<' at column ${i + 1}`);
-                }
                 if (str[i] !== ">") {
                   throw new SyntaxError(`Invalid regular expression: /${regexpStr}/: Unclosed capture group name, expected '>', found '${str[i]}' at column ${i + 1}`);
                 }
@@ -31375,6 +31721,7 @@ var require_tokenizer = __commonJS({
       updateReferences(referenceQueue, groupCount);
       return start;
     };
+    exports.tokenizer = tokenizer;
     function updateReferences(referenceQueue, groupCount) {
       for (const elem of referenceQueue.reverse()) {
         if (groupCount < elem.reference.value) {
@@ -31415,9 +31762,13 @@ var require_sets_lookup = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31427,15 +31778,25 @@ var require_sets_lookup = __commonJS({
     }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar = exports && exports.__importStar || function(mod) {
-      if (mod && mod.__esModule) return mod;
-      var result = {};
-      if (mod != null) {
-        for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
-      }
-      __setModuleDefault(result, mod);
-      return result;
-    };
+    var __importStar = exports && exports.__importStar || /* @__PURE__ */ (function() {
+      var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function(o2) {
+          var ar = [];
+          for (var k in o2) if (Object.prototype.hasOwnProperty.call(o2, k)) ar[ar.length] = k;
+          return ar;
+        };
+        return ownKeys(o);
+      };
+      return function(mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) {
+          for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        }
+        __setModuleDefault(result, mod);
+        return result;
+      };
+    })();
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.NOTANYCHAR = exports.WHITESPACE = exports.WORDS = exports.INTS = void 0;
     var Sets = __importStar(require_sets());
@@ -31470,9 +31831,13 @@ var require_write_set_tokens = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31482,23 +31847,33 @@ var require_write_set_tokens = __commonJS({
     }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar = exports && exports.__importStar || function(mod) {
-      if (mod && mod.__esModule) return mod;
-      var result = {};
-      if (mod != null) {
-        for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
-      }
-      __setModuleDefault(result, mod);
-      return result;
-    };
+    var __importStar = exports && exports.__importStar || /* @__PURE__ */ (function() {
+      var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function(o2) {
+          var ar = [];
+          for (var k in o2) if (Object.prototype.hasOwnProperty.call(o2, k)) ar[ar.length] = k;
+          return ar;
+        };
+        return ownKeys(o);
+      };
+      return function(mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) {
+          for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        }
+        __setModuleDefault(result, mod);
+        return result;
+      };
+    })();
     Object.defineProperty(exports, "__esModule", { value: true });
-    exports.writeSetTokens = exports.setChar = void 0;
+    exports.setChar = setChar;
+    exports.writeSetTokens = writeSetTokens;
     var types_1 = require_types4();
     var sets = __importStar(require_sets_lookup());
     function setChar(charCode) {
       return charCode === 94 ? "\\^" : charCode === 92 ? "\\\\" : charCode === 93 ? "\\]" : charCode === 45 ? "\\-" : String.fromCharCode(charCode);
     }
-    exports.setChar = setChar;
     function isSameSet(set, { lookup, len }) {
       if (len !== set.length) {
         return false;
@@ -31538,7 +31913,6 @@ var require_write_set_tokens = __commonJS({
       const contents = `${set.not ? "^" : ""}${tokenString}`;
       return isNested ? contents : `[${contents}]`;
     }
-    exports.writeSetTokens = writeSetTokens;
     function writeSetToken(set) {
       if (set.type === types_1.types.CHAR) {
         return setChar(set.value);
@@ -31568,7 +31942,7 @@ var require_reconstruct = __commonJS({
         throw new Error(`options or stack must be Root or Group token`);
       }
     };
-    exports.reconstruct = (token) => {
+    var reconstruct = (token) => {
       switch (token.type) {
         case types_1.types.ROOT:
           return createAlternate(token);
@@ -31585,7 +31959,7 @@ var require_reconstruct = __commonJS({
         case types_1.types.REFERENCE:
           return `\\${token.value}`;
         case types_1.types.SET:
-          return write_set_tokens_1.writeSetTokens(token);
+          return (0, write_set_tokens_1.writeSetTokens)(token);
         case types_1.types.GROUP: {
           const prefix = token.name ? `?<${token.name}>` : token.remember ? "" : token.followedBy ? "?=" : token.notFollowedBy ? "?!" : "?:";
           return `(${prefix}${createAlternate(token)})`;
@@ -31606,14 +31980,15 @@ var require_reconstruct = __commonJS({
           } else {
             endWith = `{${min},${max}}`;
           }
-          return `${exports.reconstruct(token.value)}${endWith}`;
+          return `${(0, exports.reconstruct)(token.value)}${endWith}`;
         }
         case types_1.types.RANGE:
-          return `${write_set_tokens_1.setChar(token.from)}-${write_set_tokens_1.setChar(token.to)}`;
+          return `${(0, write_set_tokens_1.setChar)(token.from)}-${(0, write_set_tokens_1.setChar)(token.to)}`;
         default:
           throw new Error(`Invalid token type ${token}`);
       }
     };
+    exports.reconstruct = reconstruct;
   }
 });
 
@@ -31623,9 +31998,13 @@ var require_dist3 = __commonJS({
     "use strict";
     var __createBinding = exports && exports.__createBinding || (Object.create ? (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
-      Object.defineProperty(o, k2, { enumerable: true, get: function() {
-        return m[k];
-      } });
+      var desc = Object.getOwnPropertyDescriptor(m, k);
+      if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+        desc = { enumerable: true, get: function() {
+          return m[k];
+        } };
+      }
+      Object.defineProperty(o, k2, desc);
     }) : (function(o, m, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m[k];
@@ -31939,11 +32318,12 @@ var require_handler_storage = __commonJS({
         }
       }
       _compileCreateParamsObject(params) {
-        const fnBody = [];
-        fnBody.push("const fn = function _createParamsObject (paramsArray) {");
+        const fnBody = ["'use strict'"];
+        fnBody.push("const fn = function _createParamsObject (param0, param1, param2, param3, extraParams) {");
         fnBody.push("const params = new NullObject()");
         for (let i = 0; i < params.length; i++) {
-          fnBody.push(`params['${params[i]}'] = paramsArray[${i}]`);
+          const value = i < 4 ? `param${i}` : `extraParams[${i - 4}]`;
+          fnBody.push(`params[${JSON.stringify(params[i])}] = ${value}`);
         }
         fnBody.push("return params");
         fnBody.push("}");
@@ -31992,10 +32372,10 @@ var require_handler_storage = __commonJS({
           this.constrainedHandlerStores[constraint] = store2;
           this._buildConstraintStore(store2, constraint);
         }
-        const lines = [];
+        const lines = ["'use strict'"];
         lines.push(`
     let candidates = ${(1 << this.handlers.length) - 1}
-    let mask, matches
+    let mask, matches, value
     `);
         for (const constraint of this.constraints) {
           lines.push(`
@@ -32039,11 +32419,45 @@ var require_node = __commonJS({
       PARAMETRIC: 1,
       WILDCARD: 2
     };
+    var LONG_PREFIX_MIN_LENGTH = 16;
+    function matchSingleCharPrefix() {
+      return true;
+    }
+    function compilePrefixMatch(prefix) {
+      if (prefix.length === 1) {
+        return matchSingleCharPrefix;
+      }
+      if (prefix.length >= LONG_PREFIX_MIN_LENGTH) {
+        return function matchLongPrefix(path, i) {
+          return path.indexOf(prefix, i) === i;
+        };
+      }
+      const lines = [];
+      for (let i = 1; i < prefix.length; i++) {
+        const charCode = prefix.charCodeAt(i);
+        lines.push(`path.charCodeAt(i + ${i}) === ${charCode}`);
+      }
+      return new Function("path", "i", `'use strict'
+return ${lines.join(" && ")}`);
+    }
     var Node = class {
-      constructor() {
+      constructor(kind, prefix, regex, staticSuffix, nodePath) {
+        this.kind = kind;
+        this.prefix = prefix;
         this.isLeafNode = false;
         this.routes = null;
         this.handlerStorage = null;
+        this.staticChildrenCharCodes = [];
+        this.staticChildrenNodes = [];
+        this.parametricChildren = [];
+        this.wildcardChild = null;
+        this.matchPrefix = kind === NODE_TYPES.STATIC ? compilePrefixMatch(prefix) : null;
+        this.isRegex = regex != null;
+        this.regex = regex || null;
+        this.staticSuffix = staticSuffix || null;
+        this.nodePaths = kind === NODE_TYPES.PARAMETRIC ? /* @__PURE__ */ new Set([nodePath]) : null;
+        this.regexParamCount = 0;
+        this.regexStaticLength = 0;
       }
       addRoute(route, constrainer) {
         if (this.routes === null) {
@@ -32055,13 +32469,6 @@ var require_node = __commonJS({
         this.isLeafNode = true;
         this.routes.push(route);
         this.handlerStorage.addHandler(constrainer, route);
-      }
-    };
-    var ParentNode = class extends Node {
-      constructor() {
-        super();
-        this.staticChildrenCharCodes = [];
-        this.staticChildrenNodes = [];
       }
       setStaticChild(label, node) {
         const charCode = label.charCodeAt(0);
@@ -32113,19 +32520,9 @@ var require_node = __commonJS({
           }
           return staticChild.createStaticChild(path.slice(i));
         }
-        const node = new StaticNode(path);
+        const node = createStaticNode(path);
         this.setStaticChild(path.charAt(0), node);
         return node;
-      }
-    };
-    var StaticNode = class _StaticNode extends ParentNode {
-      constructor(prefix) {
-        super();
-        this.prefix = prefix;
-        this.wildcardChild = null;
-        this.parametricChildren = [];
-        this.kind = NODE_TYPES.STATIC;
-        this._compilePrefixMatch();
       }
       getParametricChild(regex) {
         const regexpSource = regex && regex.source;
@@ -32138,13 +32535,17 @@ var require_node = __commonJS({
         }
         return null;
       }
-      createParametricChild(regex, staticSuffix, nodePath) {
+      createParametricChild(regex, staticSuffix, nodePath, regexParamCount, regexStaticLength) {
         let parametricChild = this.getParametricChild(regex);
         if (parametricChild) {
           parametricChild.nodePaths.add(nodePath);
+          parametricChild.regexParamCount = Math.max(parametricChild.regexParamCount, regexParamCount);
+          parametricChild.regexStaticLength = Math.max(parametricChild.regexStaticLength, regexStaticLength);
           return parametricChild;
         }
-        parametricChild = new ParametricNode(regex, staticSuffix, nodePath);
+        parametricChild = createParametricNode(regex, staticSuffix, nodePath);
+        parametricChild.regexParamCount = regexParamCount;
+        parametricChild.regexStaticLength = regexStaticLength;
         this.parametricChildren.push(parametricChild);
         this.parametricChildren.sort((child1, child2) => {
           if (!child1.isRegex) return 1;
@@ -32161,19 +32562,13 @@ var require_node = __commonJS({
         return this.wildcardChild;
       }
       createWildcardChild() {
-        this.wildcardChild = this.getWildcardChild() || new WildcardNode();
+        this.wildcardChild = this.getWildcardChild() || createWildcardNode();
         return this.wildcardChild;
       }
-      split(parentNode, length) {
-        const parentPrefix = this.prefix.slice(0, length);
-        const childPrefix = this.prefix.slice(length);
-        this.prefix = childPrefix;
-        this._compilePrefixMatch();
-        const staticNode = new _StaticNode(parentPrefix);
-        staticNode.setStaticChild(childPrefix.charAt(0), this);
-        parentNode.setStaticChild(parentPrefix.charAt(0), staticNode);
-        return staticNode;
-      }
+      // Returns the next node to visit for the path at pathIndex, preferring a
+      // static child, then the first parametric child, then the wildcard. Every
+      // sibling that is skipped over is pushed on nodeStack as a flat triple
+      // (node, pathIndex, paramsCount) so lookup can backtrack to it later.
       getNextNode(path, pathIndex, nodeStack, paramsCount) {
         let node = this.findStaticMatchingChild(path, pathIndex);
         let parametricBrotherNodeIndex = 0;
@@ -32185,355 +32580,34 @@ var require_node = __commonJS({
           parametricBrotherNodeIndex = 1;
         }
         if (this.wildcardChild !== null) {
-          nodeStack.push({
-            paramsCount,
-            brotherPathIndex: pathIndex,
-            brotherNode: this.wildcardChild
-          });
+          nodeStack.push(this.wildcardChild, pathIndex, paramsCount);
         }
         for (let i = this.parametricChildren.length - 1; i >= parametricBrotherNodeIndex; i--) {
-          nodeStack.push({
-            paramsCount,
-            brotherPathIndex: pathIndex,
-            brotherNode: this.parametricChildren[i]
-          });
+          nodeStack.push(this.parametricChildren[i], pathIndex, paramsCount);
         }
         return node;
       }
-      _compilePrefixMatch() {
-        if (this.prefix.length === 1) {
-          this.matchPrefix = () => true;
-          return;
-        }
-        const lines = [];
-        for (let i = 1; i < this.prefix.length; i++) {
-          const charCode = this.prefix.charCodeAt(i);
-          lines.push(`path.charCodeAt(i + ${i}) === ${charCode}`);
-        }
-        this.matchPrefix = new Function("path", "i", `return ${lines.join(" && ")}`);
+      split(parentNode, length) {
+        const parentPrefix = this.prefix.slice(0, length);
+        const childPrefix = this.prefix.slice(length);
+        this.prefix = childPrefix;
+        this.matchPrefix = compilePrefixMatch(childPrefix);
+        const staticNode = createStaticNode(parentPrefix);
+        staticNode.setStaticChild(childPrefix.charAt(0), this);
+        parentNode.setStaticChild(parentPrefix.charAt(0), staticNode);
+        return staticNode;
       }
     };
-    var ParametricNode = class extends ParentNode {
-      constructor(regex, staticSuffix, nodePath) {
-        super();
-        this.isRegex = !!regex;
-        this.regex = regex || null;
-        this.staticSuffix = staticSuffix || null;
-        this.kind = NODE_TYPES.PARAMETRIC;
-        this.nodePaths = /* @__PURE__ */ new Set([nodePath]);
-      }
-      getNextNode(path, pathIndex) {
-        return this.findStaticMatchingChild(path, pathIndex);
-      }
-    };
-    var WildcardNode = class extends Node {
-      constructor() {
-        super();
-        this.kind = NODE_TYPES.WILDCARD;
-      }
-      getNextNode() {
-        return null;
-      }
-    };
-    module.exports = { StaticNode, ParametricNode, WildcardNode, NODE_TYPES };
-  }
-});
-
-// node_modules/find-my-way/lib/strategies/accept-version.js
-var require_accept_version = __commonJS({
-  "node_modules/find-my-way/lib/strategies/accept-version.js"(exports, module) {
-    "use strict";
-    var assert = __require("node:assert");
-    function SemVerStore() {
-      if (!(this instanceof SemVerStore)) {
-        return new SemVerStore();
-      }
-      this.store = /* @__PURE__ */ new Map();
-      this.maxMajor = 0;
-      this.maxMinors = {};
-      this.maxPatches = {};
+    function createStaticNode(prefix) {
+      return new Node(NODE_TYPES.STATIC, prefix, null, null, null);
     }
-    SemVerStore.prototype.set = function(version, store2) {
-      if (typeof version !== "string") {
-        throw new TypeError("Version should be a string");
-      }
-      let [major, minor, patch] = version.split(".", 3);
-      if (isNaN(major)) {
-        throw new TypeError("Major version must be a numeric value");
-      }
-      major = Number(major);
-      minor = Number(minor) || 0;
-      patch = Number(patch) || 0;
-      if (major >= this.maxMajor) {
-        this.maxMajor = major;
-        this.store.set("x", store2);
-        this.store.set("*", store2);
-        this.store.set("x.x", store2);
-        this.store.set("x.x.x", store2);
-      }
-      if (minor >= (this.maxMinors[major] || 0)) {
-        this.maxMinors[major] = minor;
-        this.store.set(`${major}.x`, store2);
-        this.store.set(`${major}.x.x`, store2);
-      }
-      if (patch >= (this.maxPatches[`${major}.${minor}`] || 0)) {
-        this.maxPatches[`${major}.${minor}`] = patch;
-        this.store.set(`${major}.${minor}.x`, store2);
-      }
-      this.store.set(`${major}.${minor}.${patch}`, store2);
-      return this;
-    };
-    SemVerStore.prototype.get = function(version) {
-      return this.store.get(version);
-    };
-    module.exports = {
-      name: "version",
-      mustMatchWhenDerived: true,
-      storage: SemVerStore,
-      validate(value) {
-        assert(typeof value === "string", "Version should be a string");
-      }
-    };
-  }
-});
-
-// node_modules/find-my-way/lib/strategies/accept-host.js
-var require_accept_host = __commonJS({
-  "node_modules/find-my-way/lib/strategies/accept-host.js"(exports, module) {
-    "use strict";
-    var assert = __require("node:assert");
-    function HostStorage() {
-      const hosts = /* @__PURE__ */ new Map();
-      const regexHosts = [];
-      const regexCache = /* @__PURE__ */ new Map();
-      return {
-        get: (host) => {
-          const exact = hosts.get(host);
-          if (exact) {
-            return exact;
-          }
-          if (regexHosts.length === 0) return void 0;
-          if (regexCache.has(host)) return regexCache.get(host);
-          for (const regex of regexHosts) {
-            if (regex.host.test(host)) {
-              regexCache.set(host, regex.value);
-              return regex.value;
-            }
-          }
-          regexCache.set(host, void 0);
-        },
-        set: (host, value) => {
-          if (host instanceof RegExp) {
-            const safeRegex = new RegExp(host.source, host.flags.replace(/[gy]/g, ""));
-            regexHosts.push({ host: safeRegex, value });
-            regexCache.clear();
-          } else {
-            hosts.set(host, value);
-          }
-        }
-      };
+    function createParametricNode(regex, staticSuffix, nodePath) {
+      return new Node(NODE_TYPES.PARAMETRIC, "", regex, staticSuffix, nodePath);
     }
-    module.exports = {
-      name: "host",
-      mustMatchWhenDerived: false,
-      storage: HostStorage,
-      validate(value) {
-        assert(typeof value === "string" || Object.prototype.toString.call(value) === "[object RegExp]", "Host should be a string or a RegExp");
-      }
-    };
-  }
-});
-
-// node_modules/find-my-way/lib/constrainer.js
-var require_constrainer = __commonJS({
-  "node_modules/find-my-way/lib/constrainer.js"(exports, module) {
-    "use strict";
-    var acceptVersionStrategy = require_accept_version();
-    var acceptHostStrategy = require_accept_host();
-    var assert = __require("node:assert");
-    var Constrainer = class {
-      constructor(customStrategies) {
-        this.strategies = {
-          version: acceptVersionStrategy,
-          host: acceptHostStrategy
-        };
-        this.strategiesInUse = /* @__PURE__ */ new Set();
-        this.asyncStrategiesInUse = /* @__PURE__ */ new Set();
-        if (customStrategies) {
-          for (const strategy of Object.values(customStrategies)) {
-            this.addConstraintStrategy(strategy);
-          }
-        }
-      }
-      isStrategyUsed(strategyName) {
-        return this.strategiesInUse.has(strategyName) || this.asyncStrategiesInUse.has(strategyName);
-      }
-      hasConstraintStrategy(strategyName) {
-        const customConstraintStrategy = this.strategies[strategyName];
-        if (customConstraintStrategy !== void 0) {
-          return customConstraintStrategy.isCustom || this.isStrategyUsed(strategyName);
-        }
-        return false;
-      }
-      addConstraintStrategy(strategy) {
-        assert(typeof strategy.name === "string" && strategy.name !== "", "strategy.name is required.");
-        assert(strategy.storage && typeof strategy.storage === "function", "strategy.storage function is required.");
-        assert(strategy.deriveConstraint && typeof strategy.deriveConstraint === "function", "strategy.deriveConstraint function is required.");
-        if (this.strategies[strategy.name] && this.strategies[strategy.name].isCustom) {
-          throw new Error(`There already exists a custom constraint with the name ${strategy.name}.`);
-        }
-        if (this.isStrategyUsed(strategy.name)) {
-          throw new Error(`There already exists a route with ${strategy.name} constraint.`);
-        }
-        strategy.isCustom = true;
-        strategy.isAsync = strategy.deriveConstraint.length === 3;
-        this.strategies[strategy.name] = strategy;
-        if (strategy.mustMatchWhenDerived) {
-          this.noteUsage({ [strategy.name]: strategy });
-        }
-      }
-      deriveConstraints(req, ctx, done) {
-        const constraints = this.deriveSyncConstraints(req, ctx);
-        if (done === void 0) {
-          return constraints;
-        }
-        this.deriveAsyncConstraints(constraints, req, ctx, done);
-      }
-      deriveSyncConstraints(req, ctx) {
-        return void 0;
-      }
-      // When new constraints start getting used, we need to rebuild the deriver to derive them. Do so if we see novel constraints used.
-      noteUsage(constraints) {
-        if (constraints) {
-          const beforeSize = this.strategiesInUse.size;
-          for (const key in constraints) {
-            if (!Object.hasOwn(constraints, key)) continue;
-            const strategy = this.strategies[key];
-            if (strategy.isAsync) {
-              this.asyncStrategiesInUse.add(key);
-            } else {
-              this.strategiesInUse.add(key);
-            }
-          }
-          if (beforeSize !== this.strategiesInUse.size) {
-            this._buildDeriveConstraints();
-          }
-        }
-      }
-      newStoreForConstraint(constraint) {
-        if (!this.strategies[constraint]) {
-          throw new Error(`No strategy registered for constraint key ${constraint}`);
-        }
-        return this.strategies[constraint].storage();
-      }
-      validateConstraints(constraints) {
-        for (const key in constraints) {
-          if (!Object.hasOwn(constraints, key)) continue;
-          const value = constraints[key];
-          if (typeof value === "undefined") {
-            throw new Error("Can't pass an undefined constraint value, must pass null or no key at all");
-          }
-          const strategy = this.strategies[key];
-          if (!strategy) {
-            throw new Error(`No strategy registered for constraint key ${key}`);
-          }
-          if (strategy.validate) {
-            strategy.validate(value);
-          }
-        }
-      }
-      deriveAsyncConstraints(constraints, req, ctx, done) {
-        let asyncConstraintsCount = this.asyncStrategiesInUse.size;
-        if (asyncConstraintsCount === 0) {
-          done(null, constraints);
-          return;
-        }
-        let errored = false;
-        constraints = constraints || {};
-        for (const key of this.asyncStrategiesInUse) {
-          const strategy = this.strategies[key];
-          strategy.deriveConstraint(req, ctx, (err, constraintValue) => {
-            if (errored) return;
-            if (err !== null) {
-              errored = true;
-              done(err);
-              return;
-            }
-            constraints[key] = constraintValue;
-            if (--asyncConstraintsCount === 0) {
-              done(null, constraints);
-            }
-          });
-        }
-      }
-      // Optimization: build a fast function for deriving the constraints for all the strategies at once. We inline the definitions of the version constraint and the host constraint for performance.
-      // If no constraining strategies are in use (no routes constrain on host, or version, or any custom strategies) then we don't need to derive constraints for each route match, so don't do anything special, and just return undefined
-      // This allows us to not allocate an object to hold constraint values if no constraints are defined.
-      _buildDeriveConstraints() {
-        if (this.strategiesInUse.size === 0) return;
-        const lines = ["return {"];
-        for (const key of this.strategiesInUse) {
-          const strategy = this.strategies[key];
-          if (!strategy.isCustom) {
-            if (key === "version") {
-              lines.push("   version: req.headers['accept-version'],");
-            } else {
-              lines.push("   host: req.headers.host || req.headers[':authority'],");
-            }
-          } else {
-            lines.push(`  ${strategy.name}: this.strategies.${key}.deriveConstraint(req, ctx),`);
-          }
-        }
-        lines.push("}");
-        this.deriveSyncConstraints = new Function("req", "ctx", lines.join("\n")).bind(this);
-      }
-    };
-    module.exports = Constrainer;
-  }
-});
-
-// node_modules/find-my-way/lib/http-methods.js
-var require_http_methods = __commonJS({
-  "node_modules/find-my-way/lib/http-methods.js"(exports, module) {
-    "use strict";
-    var httpMethods = [
-      "ACL",
-      "BIND",
-      "CHECKOUT",
-      "CONNECT",
-      "COPY",
-      "DELETE",
-      "GET",
-      "HEAD",
-      "LINK",
-      "LOCK",
-      "M-SEARCH",
-      "MERGE",
-      "MKACTIVITY",
-      "MKCALENDAR",
-      "MKCOL",
-      "MOVE",
-      "NOTIFY",
-      "OPTIONS",
-      "PATCH",
-      "POST",
-      "PROPFIND",
-      "PROPPATCH",
-      "PURGE",
-      "PUT",
-      "QUERY",
-      "REBIND",
-      "REPORT",
-      "SEARCH",
-      "SOURCE",
-      "SUBSCRIBE",
-      "TRACE",
-      "UNBIND",
-      "UNLINK",
-      "UNLOCK",
-      "UNSUBSCRIBE"
-    ];
-    module.exports = httpMethods;
+    function createWildcardNode() {
+      return new Node(NODE_TYPES.WILDCARD, "", null, null, null);
+    }
+    module.exports = { Node, createStaticNode, createParametricNode, createWildcardNode, NODE_TYPES };
   }
 });
 
@@ -32625,13 +32699,12 @@ var require_url_sanitizer = __commonJS({
       }
       return { path, querystring: "", shouldDecodeParam: false };
     }
-    function reencodePercentChar(path, index) {
-      return path.slice(0, index + 1) + "25" + path.slice(index + 1);
-    }
     function safeDecodeURIPercentScan(path, useSemicolonDelimiter, startIndex) {
       let shouldDecode = false;
       let shouldDecodeParam = false;
       let querystring = "";
+      let percentIndexes = null;
+      let pathEnd = -1;
       for (let i = startIndex; i < path.length; i++) {
         const charCode = path.charCodeAt(i);
         if (charCode === 37) {
@@ -32642,18 +32715,31 @@ var require_url_sanitizer = __commonJS({
             shouldDecodeParam = true;
             if (componentCharCode === 37) {
               shouldDecode = true;
-              path = reencodePercentChar(path, i);
-              i += 2;
+              if (percentIndexes === null) percentIndexes = [];
+              percentIndexes.push(i);
             }
             i += 2;
           }
         } else if (charCode === 63 || charCode === 35 || charCode === 59 && useSemicolonDelimiter) {
           querystring = path.slice(i + 1);
-          path = path.slice(0, i);
+          pathEnd = i;
           break;
         }
       }
-      const decodedPath = shouldDecode ? decodeURI(path) : path;
+      let decodedPath;
+      if (percentIndexes === null) {
+        decodedPath = pathEnd === -1 ? path : path.slice(0, pathEnd);
+      } else {
+        const parts = [];
+        let last = 0;
+        for (const index of percentIndexes) {
+          parts.push(path.slice(last, index), "%2525");
+          last = index + 3;
+        }
+        parts.push(path.slice(last, pathEnd === -1 ? path.length : pathEnd));
+        decodedPath = parts.join("");
+      }
+      if (shouldDecode) decodedPath = decodeURI(decodedPath);
       return { path: decodedPath, querystring, shouldDecodeParam };
     }
     function safeDecodeURIComponent(uriComponent) {
@@ -32676,6 +32762,828 @@ var require_url_sanitizer = __commonJS({
   }
 });
 
+// node_modules/find-my-way/lib/compiler.js
+var require_compiler = __commonJS({
+  "node_modules/find-my-way/lib/compiler.js"(exports, module) {
+    "use strict";
+    var { NODE_TYPES } = require_node();
+    var { NullObject } = require_null_object();
+    var { safeDecodeURIComponent } = require_url_sanitizer();
+    var LONG_PREFIX_MIN_LENGTH = 16;
+    var SCAN_LOOP_MAX_LENGTH = 12;
+    var SPLIT_LINES = 250;
+    var FUNCTION_LINES = 400;
+    var FLAG = /* @__PURE__ */ Symbol("find-my-way.compiled.flag");
+    var NO_MATCH = /* @__PURE__ */ Symbol("find-my-way.compiled.no-match");
+    var POSITION_PLACEHOLDER = "POS";
+    var RETRY_PLACEHOLDER = "RETRY";
+    var POSITION_PATTERN = new RegExp(`${POSITION_PLACEHOLDER}(?: \\+ (\\d+))?`, "g");
+    var SUM_PATTERN = /^(\S+) \+ (\d+)$/;
+    function substitutePosition(line, position) {
+      return line.replace(POSITION_PATTERN, (match, offset) => {
+        if (offset === void 0) return position;
+        const sum = SUM_PATTERN.exec(position);
+        if (sum !== null) return `${sum[1]} + ${Number(sum[2]) + Number(offset)}`;
+        if (/^\d+$/.test(position)) return String(Number(position) + Number(offset));
+        return `${position} + ${offset}`;
+      });
+    }
+    var TreeCompiler = class {
+      constructor(router, raw, target = "find") {
+        this.router = router;
+        this.raw = raw;
+        this.lookup = target === "lookup";
+        this.constNames = [];
+        this.constValues = [];
+        this.functions = [];
+        this.lines = [];
+        this.indent = 1;
+        this.maxParams = 0;
+        this.uid = 0;
+        this.tracksMaxParamLength = router.onMaxParamLength !== null;
+        this.useSemicolonDelimiter = router.useSemicolonDelimiter;
+        this.routerConst = this.addConst(router, "router");
+      }
+      addConst(value, hint) {
+        const name = `${hint}_${this.constNames.length}`;
+        this.constNames.push(name);
+        this.constValues.push(value);
+        return name;
+      }
+      emit(line) {
+        this.lines.push("  ".repeat(this.indent) + line);
+      }
+      compile(root, slow) {
+        if (this.raw) this.indent = 2;
+        this.emitNodeBody(root, null, root.prefix.length, 0, root.prefix);
+        if (this.raw) {
+          if (this.tracksMaxParamLength) {
+            this.emit("if (maxParamLengthExceeded) break raw");
+          }
+          this.emit(`if (path.indexOf('%', 1) === -1) return ${this.lookup ? `${this.routerConst}._defaultRoute(req, res, ctx)` : "null"}`);
+        } else {
+          if (this.tracksMaxParamLength) {
+            this.emit(`if (maxParamLengthExceeded) return ${this.routerConst}._onMaxParamLength(originPath)`);
+          }
+          this.emit("return null");
+        }
+        const source = ["'use strict'"];
+        for (const fn2 of this.functions) {
+          source.push(`function ${fn2.name} (${this.subtreeArguments(fn2.paramsCount, "i")}) {`);
+          source.push(`  let ${this.paramLocals(fn2.paramsCount)}`);
+          if (this.raw) {
+            source.push("  let c");
+          }
+          if (this.tracksMaxParamLength) {
+            source.push("  let maxParamLengthExceeded = false");
+          }
+          source.push(...fn2.lines);
+          if (this.tracksMaxParamLength) {
+            source.push("  return maxParamLengthExceeded ? FLAG : NO_MATCH");
+          } else {
+            source.push("  return NO_MATCH");
+          }
+          source.push("}");
+        }
+        if (this.raw) {
+          const delimiters = this.delimiterCharCodes();
+          source.push(
+            this.scanFunction("scanSegment", [47].concat(delimiters), false),
+            this.scanFunction("scanRest", delimiters, true),
+            this.lookup ? "return function compiledLookup (path, derivedConstraints, req, res, ctx) {" : "return function compiledFind (path, derivedConstraints) {",
+            "  raw: {",
+            "    if (path.charCodeAt(0) !== 47) break raw",
+            "    const pathLen = path.length",
+            "    let c",
+            `    let ${this.paramLocals(0)}`
+          );
+          if (this.tracksMaxParamLength) {
+            source.push("    let maxParamLengthExceeded = false");
+          }
+          source.push(
+            ...this.lines.map((line) => line.replaceAll(RETRY_PLACEHOLDER, "break raw")),
+            "  }",
+            this.lookup ? `  return ${this.routerConst}.callHandler(slow(path, derivedConstraints), req, res, ctx)` : "  return slow(path, derivedConstraints)",
+            "}"
+          );
+        } else {
+          source.push(
+            "return function compiledFindSanitized (path, originPath, shouldDecodeParam, derivedConstraints, querystring) {",
+            "  const pathLen = path.length",
+            `  let ${this.paramLocals(0)}`
+          );
+          if (this.tracksMaxParamLength) {
+            source.push("  let maxParamLengthExceeded = false");
+          }
+          source.push(...this.lines, "}");
+        }
+        const code = source.join("\n");
+        const factory = new Function("NullObject", "decodeParam", "slow", "FLAG", "NO_MATCH", ...this.constNames, code);
+        const fn = factory(NullObject, safeDecodeURIComponent, slow, FLAG, NO_MATCH, ...this.constValues);
+        fn.source = code;
+        return fn;
+      }
+      // Locals for the parameter values collected from slot `from` on. Four are
+      // always declared so the per-handler params constructor can be called.
+      paramLocals(from) {
+        const locals = [];
+        for (let i = from; i < Math.max(this.maxParams, 4); i++) {
+          locals.push(`p${i}`);
+        }
+        return locals.length === 0 ? "unused" : locals.join(", ");
+      }
+      // Arguments of a subtree function; `position` is what the caller passes
+      // for the path position argument `i`.
+      subtreeArguments(paramsCount, position) {
+        const args = this.raw ? ["path", "pathLen", position, "derivedConstraints"] : ["path", "originPath", "pathLen", "shouldDecodeParam", "derivedConstraints", "querystring", position];
+        if (this.lookup) args.push("req", "res", "ctx");
+        for (let i = 0; i < paramsCount; i++) args.push(`p${i}`);
+        return args.join(", ");
+      }
+      delimiterCharCodes() {
+        const delimiters = [63, 35];
+        if (this.useSemicolonDelimiter) delimiters.push(59);
+        return delimiters;
+      }
+      // Emits a scanner returning the index of the first char among `stops` (or
+      // the end of the path), or -1 as soon as a '%' is seen: the slice before a
+      // '%' may decode differently and must go through the sanitized matcher.
+      // A char loop is cheapest for the short segments that make up most paths,
+      // a native regex search wins on long ones, so the scanner starts with a
+      // bounded loop and hands anything longer over to the regex. A wildcard
+      // consumes the rest of the path, so its scanner knows the length up front
+      // and can pick the strategy before looping.
+      scanFunction(name, stops, knowsLength) {
+        const checks = stops.concat(37).map((code) => `c === ${code}`).join(" || ");
+        const charClass = stops.concat(37).map((code) => "\\x" + code.toString(16).padStart(2, "0")).join("");
+        const lines = [
+          // A global regex with lastIndex finds the first stop char in one
+          // native call, without allocating a match result.
+          `const ${name}Regex = /[${charClass}]/g`,
+          `function ${name}Long (path, i, len) {`,
+          `  ${name}Regex.lastIndex = i`,
+          `  if (!${name}Regex.test(path)) return len`,
+          `  i = ${name}Regex.lastIndex - 1`,
+          "  return path.charCodeAt(i) === 37 ? -1 : i",
+          "}",
+          `function ${name} (path, i, len) {`
+        ];
+        if (knowsLength) {
+          lines.push(`  if (len - i > ${SCAN_LOOP_MAX_LENGTH}) return ${name}Long(path, i, len)`);
+          lines.push("  for (; i < len; i++) {");
+        } else {
+          lines.push(`  const limit = len - i > ${SCAN_LOOP_MAX_LENGTH} ? i + ${SCAN_LOOP_MAX_LENGTH} : len`);
+          lines.push("  for (; i < limit; i++) {");
+        }
+        lines.push(
+          "    const c = path.charCodeAt(i)",
+          `    if (${checks}) return c === 37 ? -1 : i`,
+          "  }"
+        );
+        if (knowsLength) {
+          lines.push("  return len");
+        } else {
+          lines.push(`  return i === len ? len : ${name}Long(path, i, len)`);
+        }
+        lines.push("}");
+        return lines.join("\n");
+      }
+      // Position of `offset` chars past `base`, where base is null for the
+      // constant position after the root (no parameter consumed yet) or the
+      // name of a local holding the end of the last consumed parameter.
+      position(base, offset) {
+        if (base === null) return String(offset);
+        if (offset === 0) return base;
+        return `${base} + ${offset}`;
+      }
+      // Statement handing the lookup over to the sanitized matcher (raw mode):
+      // a jump out of the raw block, or a FLAG return from a subtree function.
+      retry() {
+        return RETRY_PLACEHOLDER;
+      }
+      // Condition for the path to end at `pos`. The raw matcher also accepts a
+      // query delimiter there, since the sanitized path stops at it.
+      endCondition(pos) {
+        if (!this.raw) return `pathLen === ${pos}`;
+        const delimiters = this.delimiterCharCodes();
+        const checks = [`pathLen === ${pos}`, `(c = path.charCodeAt(${pos})) === ${delimiters[0]}`];
+        for (let i = 1; i < delimiters.length; i++) checks.push(`c === ${delimiters[i]}`);
+        return checks.join(" || ");
+      }
+      querystringExpression(pos) {
+        if (!this.raw) return "querystring";
+        return `pathLen === ${pos} ? '' : path.slice(${pos} + 1)`;
+      }
+      // Emits the code run once a node's prefix has matched and the path
+      // position is at `offset` past `base`: the leaf check, then the children.
+      // `staticPath` is the full static path from the root to this node, or null
+      // once a parameter has been consumed on the way.
+      emitNodeBody(node, base, offset, paramsCount, staticPath) {
+        if (node.isLeafNode) {
+          const pos = this.position(base, offset);
+          if (node.kind === NODE_TYPES.WILDCARD && !this.raw) {
+            this.emitLeaf(node, paramsCount, pos);
+          } else {
+            this.emit(`if (${this.endCondition(pos)}) {`);
+            this.indent++;
+            this.emitLeaf(node, paramsCount, pos);
+            this.indent--;
+            this.emit("}");
+          }
+        }
+        this.emitStaticChildren(node, base, offset, paramsCount, staticPath);
+        this.emitParametricChildren(node, base, offset, paramsCount);
+        this.emitWildcardChild(node, base, offset, paramsCount);
+      }
+      // Like emitNodeBody, but a body too large to stay in the current function
+      // is moved to a function of its own and replaced by a call. The body is
+      // generated once against a position placeholder, which is then replaced
+      // by the real position expression or by the function's own argument.
+      emitSubtree(node, base, offset, paramsCount, staticPath) {
+        const outerLines = this.lines;
+        const outerIndent = this.indent;
+        this.lines = [];
+        this.indent = 0;
+        this.emitNodeBody(node, POSITION_PLACEHOLDER, 0, paramsCount, staticPath);
+        const bodyLines = this.lines;
+        this.lines = outerLines;
+        this.indent = outerIndent;
+        if (bodyLines.length <= SPLIT_LINES && this.lines.length + bodyLines.length <= FUNCTION_LINES) {
+          const position = this.position(base, offset);
+          const prefix = "  ".repeat(this.indent);
+          for (const line of bodyLines) {
+            this.lines.push(prefix + substitutePosition(line, position));
+          }
+          return;
+        }
+        const name = `subtree_${this.functions.length}`;
+        this.functions.push({
+          name,
+          paramsCount,
+          lines: bodyLines.map((line) => "  " + substitutePosition(line, "i").replaceAll(RETRY_PLACEHOLDER, "return FLAG"))
+        });
+        const result = `r${this.uid++}`;
+        this.emit(`const ${result} = ${name}(${this.subtreeArguments(paramsCount, this.position(base, offset))})`);
+        this.emit(`if (${result} !== NO_MATCH) {`);
+        this.emit(`  if (${result} !== FLAG) return ${result}`);
+        if (this.raw) {
+          this.emit(`  ${this.retry()}`);
+        } else if (this.tracksMaxParamLength) {
+          this.emit("  maxParamLengthExceeded = true");
+        }
+        this.emit("}");
+      }
+      emitLeaf(node, paramsCount, pos) {
+        const storage = node.handlerStorage;
+        const storageConst = this.addConst(storage, "handlers");
+        const handle = `h${this.uid++}`;
+        this.emit(`const ${handle} = ${storageConst}.getMatchingHandler(derivedConstraints)`);
+        this.emit(`if (${handle} !== null) {`);
+        this.indent++;
+        let paramsExpr;
+        if (storage.handlers.length === 1) {
+          const params = storage.handlers[0].params;
+          this.maxParams = Math.max(this.maxParams, paramsCount, params.length);
+          const paramsObject = `o${this.uid++}`;
+          this.emit(`const ${paramsObject} = new NullObject()`);
+          for (let i = 0; i < params.length; i++) {
+            this.emit(`${paramsObject}[${JSON.stringify(params[i])}] = p${i}`);
+          }
+          paramsExpr = paramsObject;
+        } else {
+          this.maxParams = Math.max(this.maxParams, paramsCount);
+          const extra = [];
+          for (let i = 4; i < paramsCount; i++) extra.push(`p${i}`);
+          const extraExpr = extra.length === 0 ? "null" : `[${extra.join(", ")}]`;
+          paramsExpr = `${handle}._createParamsObject(p0, p1, p2, p3, ${extraExpr})`;
+        }
+        const searchParams = `${this.routerConst}.querystringParser(${this.querystringExpression(pos)})`;
+        if (this.lookup) {
+          this.emit(`const q${this.uid} = ${searchParams}`);
+          this.emit("return ctx === undefined");
+          this.emit(`  ? ${handle}.handler(req, res, ${paramsExpr}, ${handle}.store, q${this.uid})`);
+          this.emit(`  : ${handle}.handler.call(ctx, req, res, ${paramsExpr}, ${handle}.store, q${this.uid})`);
+          this.uid++;
+        } else {
+          this.emit("return {");
+          this.emit(`  handler: ${handle}.handler,`);
+          this.emit(`  store: ${handle}.store,`);
+          this.emit(`  params: ${paramsExpr},`);
+          this.emit(`  searchParams: ${searchParams}`);
+          this.emit("}");
+        }
+        this.indent--;
+        this.emit("}");
+      }
+      // Condition matching a static child's prefix at the given position. The
+      // first char can be skipped when a surrounding switch already checked it.
+      prefixCondition(child, base, offset, skipFirstChar) {
+        const prefix = child.prefix;
+        if (prefix.length >= LONG_PREFIX_MIN_LENGTH) {
+          const pos = this.position(base, offset);
+          return `path.indexOf(${JSON.stringify(prefix)}, ${pos}) === ${pos}`;
+        }
+        const checks = [];
+        for (let i = skipFirstChar ? 1 : 0; i < prefix.length; i++) {
+          checks.push(`path.charCodeAt(${this.position(base, offset + i)}) === ${prefix.charCodeAt(i)}`);
+        }
+        return checks.length === 0 ? null : checks.join(" && ");
+      }
+      emitStaticChildren(node, base, offset, paramsCount, staticPath) {
+        const children = node.staticChildrenNodes;
+        if (children.length === 0) return;
+        if (children.length === 1) {
+          this.emitStaticChild(children[0], base, offset, paramsCount, staticPath, false);
+          return;
+        }
+        this.emit(`switch (path.charCodeAt(${this.position(base, offset)})) {`);
+        this.indent++;
+        for (let i = 0; i < children.length; i++) {
+          this.emit(`case ${node.staticChildrenCharCodes[i]}: {`);
+          this.indent++;
+          this.emitStaticChild(children[i], base, offset, paramsCount, staticPath, true);
+          this.emit("break");
+          this.indent--;
+          this.emit("}");
+        }
+        this.indent--;
+        this.emit("}");
+      }
+      emitStaticChild(child, base, offset, paramsCount, staticPath, skipFirstChar) {
+        const childStaticPath = staticPath === null ? null : staticPath + child.prefix;
+        const condition = this.prefixCondition(child, base, offset, skipFirstChar);
+        const end = offset + child.prefix.length;
+        const isWholePathLeaf = this.raw && childStaticPath !== null && child.isLeafNode && child.staticChildrenNodes.length === 0 && child.parametricChildren.length === 0 && child.wildcardChild === null;
+        if (isWholePathLeaf) {
+          const pos = this.position(base, end);
+          const suffix = condition === null ? this.endCondition(pos) : `${condition} && (${this.endCondition(pos)})`;
+          this.emit(`if (path === ${JSON.stringify(childStaticPath)} || (${suffix})) {`);
+          this.indent++;
+          this.emitLeaf(child, paramsCount, pos);
+          this.indent--;
+          this.emit("}");
+          return;
+        }
+        if (condition !== null) {
+          this.emit(`if (${condition}) {`);
+          this.indent++;
+        }
+        this.emitSubtree(child, base, end, paramsCount, childStaticPath);
+        if (condition !== null) {
+          this.indent--;
+          this.emit("}");
+        }
+      }
+      emitParametricChildren(node, base, offset, paramsCount) {
+        const children = node.parametricChildren;
+        if (children.length === 0) return;
+        const pos = this.position(base, offset);
+        const id = this.uid++;
+        const end = `e${id}`;
+        const value = `v${id}`;
+        if (this.raw) {
+          this.emit(`const ${end} = scanSegment(path, ${pos}, pathLen)`);
+          this.emit(`if (${end} === -1) ${this.retry()}`);
+          this.emit(`const ${value} = path.slice(${pos}, ${end})`);
+        } else {
+          this.emit(`let ${end} = originPath.indexOf('/', ${pos})`);
+          this.emit(`if (${end} === -1) ${end} = pathLen`);
+          this.emit(`let ${value} = originPath.slice(${pos}, ${end})`);
+          this.emit(`if (shouldDecodeParam) ${value} = decodeParam(${value})`);
+        }
+        for (const child of children) {
+          if (child.isRegex) {
+            this.emitRegexChild(child, end, value, paramsCount);
+          } else {
+            this.emit(`if (${value}.length <= ${this.routerConst}.maxParamLength) {`);
+            this.indent++;
+            this.emit(`p${paramsCount} = ${value}`);
+            this.emitSubtree(child, end, 0, paramsCount + 1, null);
+            this.indent--;
+            if (this.tracksMaxParamLength) {
+              this.emit("} else {");
+              this.emit("  maxParamLengthExceeded = true");
+            }
+            this.emit("}");
+          }
+        }
+      }
+      emitRegexChild(child, end, value, paramsCount) {
+        const regexConst = this.addConst(child.regex, "regex");
+        const groupCount = countCaptureGroups(child.regex);
+        const match = `m${this.uid++}`;
+        const maxLength = `${child.regexParamCount} * ${this.routerConst}.maxParamLength + ${child.regexStaticLength}`;
+        this.emit(`if (${value}.length > ${maxLength}) {`);
+        if (this.tracksMaxParamLength) {
+          this.emit("  maxParamLengthExceeded = true");
+        }
+        this.emit("} else {");
+        this.indent++;
+        this.emit(`const ${match} = ${regexConst}.exec(${value})`);
+        this.emit(`if (${match} !== null) {`);
+        this.indent++;
+        const groups = [];
+        for (let i = 1; i <= groupCount; i++) {
+          const group = `${match}g${i}`;
+          groups.push(group);
+          this.emit(`const ${group} = ${match}[${i}] ?? ''`);
+        }
+        const tooLong = groups.map((group) => `${group}.length > ${this.routerConst}.maxParamLength`).join(" || ");
+        if (groups.length > 0) {
+          this.emit(`if (${tooLong}) {`);
+          if (this.tracksMaxParamLength) {
+            this.emit("  maxParamLengthExceeded = true");
+          }
+          this.emit("} else {");
+          this.indent++;
+        }
+        for (let i = 0; i < groups.length; i++) {
+          this.emit(`p${paramsCount + i} = ${groups[i]}`);
+        }
+        this.emitSubtree(child, end, 0, paramsCount + groups.length, null);
+        if (groups.length > 0) {
+          this.indent--;
+          this.emit("}");
+        }
+        this.indent--;
+        this.emit("}");
+        this.indent--;
+        this.emit("}");
+      }
+      emitWildcardChild(node, base, offset, paramsCount) {
+        const child = node.wildcardChild;
+        if (child === null) return;
+        const pos = this.position(base, offset);
+        const id = this.uid++;
+        const value = `w${id}`;
+        this.emit("{");
+        this.indent++;
+        if (this.raw) {
+          const end = `e${id}`;
+          this.emit(`const ${end} = scanRest(path, ${pos}, pathLen)`);
+          this.emit(`if (${end} === -1) ${this.retry()}`);
+          this.emit(`const ${value} = path.slice(${pos}, ${end})`);
+          this.emit(`p${paramsCount} = ${value}`);
+          this.emitNodeBody(child, end, 0, paramsCount + 1, null);
+        } else {
+          this.emit(`let ${value} = originPath.slice(${pos})`);
+          this.emit(`if (shouldDecodeParam) ${value} = decodeParam(${value})`);
+          this.emit(`p${paramsCount} = ${value}`);
+          this.emitNodeBody(child, "pathLen", 0, paramsCount + 1, null);
+        }
+        this.indent--;
+        this.emit("}");
+      }
+    };
+    function countCaptureGroups(regex) {
+      return new RegExp(regex.source + "|").exec("").length - 1;
+    }
+    function supportsRawMatching(router, root) {
+      if (router.ignoreTrailingSlash || router.ignoreDuplicateSlashes || router.caseSensitive === false) {
+        return false;
+      }
+      const forbidden = router.useSemicolonDelimiter ? /[%?#;]/ : /[%?#]/;
+      const stack = [root];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (forbidden.test(node.prefix)) return false;
+        stack.push(...node.staticChildrenNodes, ...node.parametricChildren);
+        if (node.wildcardChild !== null) stack.push(node.wildcardChild);
+      }
+      return true;
+    }
+    function compileTree(router, root) {
+      const sanitized = new TreeCompiler(router, false).compile(root, null);
+      const slow = function findSanitized(path, derivedConstraints) {
+        return router._findSanitized(sanitized, path, derivedConstraints);
+      };
+      if (!supportsRawMatching(router, root)) {
+        return {
+          find: slow,
+          lookup: function lookupSanitized(path, derivedConstraints, req, res, ctx) {
+            return router.callHandler(slow(path, derivedConstraints), req, res, ctx);
+          }
+        };
+      }
+      return {
+        find: new TreeCompiler(router, true, "find").compile(root, slow),
+        lookup: new TreeCompiler(router, true, "lookup").compile(root, slow)
+      };
+    }
+    module.exports = { compileTree };
+  }
+});
+
+// node_modules/find-my-way/lib/strategies/accept-version.js
+var require_accept_version = __commonJS({
+  "node_modules/find-my-way/lib/strategies/accept-version.js"(exports, module) {
+    "use strict";
+    var assert = __require("node:assert");
+    function SemVerStore() {
+      if (!(this instanceof SemVerStore)) {
+        return new SemVerStore();
+      }
+      this.store = /* @__PURE__ */ new Map();
+      this.maxMajor = 0;
+      this.maxMinors = {};
+      this.maxPatches = {};
+    }
+    SemVerStore.prototype.set = function(version, store2) {
+      if (typeof version !== "string") {
+        throw new TypeError("Version should be a string");
+      }
+      let [major, minor, patch] = version.split(".", 3);
+      if (isNaN(major)) {
+        throw new TypeError("Major version must be a numeric value");
+      }
+      major = Number(major);
+      minor = Number(minor) || 0;
+      patch = Number(patch) || 0;
+      if (major >= this.maxMajor) {
+        this.maxMajor = major;
+        this.store.set("x", store2);
+        this.store.set("*", store2);
+        this.store.set("x.x", store2);
+        this.store.set("x.x.x", store2);
+      }
+      if (minor >= (this.maxMinors[major] || 0)) {
+        this.maxMinors[major] = minor;
+        this.store.set(`${major}.x`, store2);
+        this.store.set(`${major}.x.x`, store2);
+      }
+      if (patch >= (this.maxPatches[`${major}.${minor}`] || 0)) {
+        this.maxPatches[`${major}.${minor}`] = patch;
+        this.store.set(`${major}.${minor}.x`, store2);
+      }
+      this.store.set(`${major}.${minor}.${patch}`, store2);
+      return this;
+    };
+    SemVerStore.prototype.get = function(version) {
+      return this.store.get(version);
+    };
+    module.exports = {
+      name: "version",
+      mustMatchWhenDerived: true,
+      storage: SemVerStore,
+      validate(value) {
+        assert(typeof value === "string", "Version should be a string");
+      }
+    };
+  }
+});
+
+// node_modules/find-my-way/lib/strategies/accept-host.js
+var require_accept_host = __commonJS({
+  "node_modules/find-my-way/lib/strategies/accept-host.js"(exports, module) {
+    "use strict";
+    var assert = __require("node:assert");
+    var REGEX_CACHE_MAX_SIZE = 1e3;
+    var REGEX_CACHE_EVICTION_SIZE = REGEX_CACHE_MAX_SIZE / 2;
+    function HostStorage() {
+      const hosts = /* @__PURE__ */ new Map();
+      const regexHosts = [];
+      const regexCache = /* @__PURE__ */ new Map();
+      function cacheRegexResult(host, value) {
+        if (regexCache.size >= REGEX_CACHE_MAX_SIZE) {
+          const keys2 = regexCache.keys();
+          for (let i = 0; i < REGEX_CACHE_EVICTION_SIZE; i++) {
+            regexCache.delete(keys2.next().value);
+          }
+        }
+        regexCache.set(host, value);
+      }
+      return {
+        get: (host) => {
+          const exact = hosts.get(host);
+          if (exact) {
+            return exact;
+          }
+          if (regexHosts.length === 0) return void 0;
+          if (regexCache.has(host)) return regexCache.get(host);
+          for (const regex of regexHosts) {
+            if (regex.host.test(host)) {
+              cacheRegexResult(host, regex.value);
+              return regex.value;
+            }
+          }
+          cacheRegexResult(host, void 0);
+        },
+        set: (host, value) => {
+          if (host instanceof RegExp) {
+            const safeRegex = new RegExp(host.source, host.flags.replace(/[gy]/g, ""));
+            regexHosts.push({ host: safeRegex, value });
+            regexCache.clear();
+          } else {
+            hosts.set(host, value);
+          }
+        }
+      };
+    }
+    module.exports = {
+      name: "host",
+      mustMatchWhenDerived: false,
+      storage: HostStorage,
+      validate(value) {
+        assert(typeof value === "string" || Object.prototype.toString.call(value) === "[object RegExp]", "Host should be a string or a RegExp");
+      }
+    };
+  }
+});
+
+// node_modules/find-my-way/lib/constrainer.js
+var require_constrainer = __commonJS({
+  "node_modules/find-my-way/lib/constrainer.js"(exports, module) {
+    "use strict";
+    var acceptVersionStrategy = require_accept_version();
+    var acceptHostStrategy = require_accept_host();
+    var assert = __require("node:assert");
+    var Constrainer = class {
+      constructor(customStrategies) {
+        this.strategies = {
+          version: acceptVersionStrategy,
+          host: acceptHostStrategy
+        };
+        this.strategiesInUse = /* @__PURE__ */ new Set();
+        this.asyncStrategiesInUse = /* @__PURE__ */ new Set();
+        if (customStrategies) {
+          for (const strategy of Object.values(customStrategies)) {
+            this.addConstraintStrategy(strategy);
+          }
+        }
+      }
+      isStrategyUsed(strategyName) {
+        return this.strategiesInUse.has(strategyName) || this.asyncStrategiesInUse.has(strategyName);
+      }
+      hasConstraintStrategy(strategyName) {
+        if (!Object.hasOwn(this.strategies, strategyName)) return false;
+        const customConstraintStrategy = this.strategies[strategyName];
+        if (customConstraintStrategy !== void 0) {
+          return customConstraintStrategy.isCustom || this.isStrategyUsed(strategyName);
+        }
+        return false;
+      }
+      addConstraintStrategy(strategy) {
+        assert(typeof strategy.name === "string" && strategy.name !== "", "strategy.name is required.");
+        assert(strategy.storage && typeof strategy.storage === "function", "strategy.storage function is required.");
+        assert(strategy.deriveConstraint && typeof strategy.deriveConstraint === "function", "strategy.deriveConstraint function is required.");
+        if (Object.hasOwn(this.strategies, strategy.name) && this.strategies[strategy.name].isCustom) {
+          throw new Error(`There already exists a custom constraint with the name ${strategy.name}.`);
+        }
+        if (this.isStrategyUsed(strategy.name)) {
+          throw new Error(`There already exists a route with ${strategy.name} constraint.`);
+        }
+        strategy.isCustom = true;
+        strategy.isAsync = strategy.deriveConstraint.length === 3;
+        this.strategies[strategy.name] = strategy;
+        if (strategy.mustMatchWhenDerived) {
+          this.noteUsage({ [strategy.name]: strategy });
+        }
+      }
+      deriveConstraints(req, ctx, done) {
+        const constraints = this.deriveSyncConstraints(req, ctx);
+        if (done === void 0) {
+          return constraints;
+        }
+        this.deriveAsyncConstraints(constraints, req, ctx, done);
+      }
+      deriveSyncConstraints(req, ctx) {
+        return void 0;
+      }
+      // When new constraints start getting used, we need to rebuild the deriver to derive them. Do so if we see novel constraints used.
+      noteUsage(constraints) {
+        if (constraints) {
+          const beforeSize = this.strategiesInUse.size;
+          for (const key in constraints) {
+            if (!Object.hasOwn(constraints, key) || !Object.hasOwn(this.strategies, key)) continue;
+            const strategy = this.strategies[key];
+            if (strategy.isAsync) {
+              this.asyncStrategiesInUse.add(key);
+            } else {
+              this.strategiesInUse.add(key);
+            }
+          }
+          if (beforeSize !== this.strategiesInUse.size) {
+            this._buildDeriveConstraints();
+          }
+        }
+      }
+      newStoreForConstraint(constraint) {
+        if (!Object.hasOwn(this.strategies, constraint) || !this.strategies[constraint]) {
+          throw new Error(`No strategy registered for constraint key ${constraint}`);
+        }
+        return this.strategies[constraint].storage();
+      }
+      validateConstraints(constraints) {
+        for (const key in constraints) {
+          if (!Object.hasOwn(constraints, key)) continue;
+          const value = constraints[key];
+          if (typeof value === "undefined") {
+            throw new Error("Can't pass an undefined constraint value, must pass null or no key at all");
+          }
+          const strategy = Object.hasOwn(this.strategies, key) ? this.strategies[key] : void 0;
+          if (!strategy) {
+            throw new Error(`No strategy registered for constraint key ${key}`);
+          }
+          if (strategy.validate) {
+            strategy.validate(value);
+          }
+        }
+      }
+      deriveAsyncConstraints(constraints, req, ctx, done) {
+        let asyncConstraintsCount = this.asyncStrategiesInUse.size;
+        if (asyncConstraintsCount === 0) {
+          done(null, constraints);
+          return;
+        }
+        let errored = false;
+        constraints = constraints || {};
+        for (const key of this.asyncStrategiesInUse) {
+          const strategy = this.strategies[key];
+          strategy.deriveConstraint(req, ctx, (err, constraintValue) => {
+            if (errored) return;
+            if (err !== null) {
+              errored = true;
+              done(err);
+              return;
+            }
+            constraints[key] = constraintValue;
+            if (--asyncConstraintsCount === 0) {
+              done(null, constraints);
+            }
+          });
+        }
+      }
+      // Optimization: build a fast function for deriving the constraints for all the strategies at once. We inline the definitions of the version constraint and the host constraint for performance.
+      // If no constraining strategies are in use (no routes constrain on host, or version, or any custom strategies) then we don't need to derive constraints for each route match, so don't do anything special, and just return undefined
+      // This allows us to not allocate an object to hold constraint values if no constraints are defined.
+      _buildDeriveConstraints() {
+        if (this.strategiesInUse.size === 0) return;
+        const lines = ["'use strict'", "return {"];
+        for (const key of this.strategiesInUse) {
+          const strategy = this.strategies[key];
+          if (!strategy.isCustom) {
+            if (key === "version") {
+              lines.push("   version: req.headers['accept-version'],");
+            } else {
+              lines.push("   host: req.headers.host || req.headers[':authority'],");
+            }
+          } else {
+            lines.push(`  ${strategy.name}: this.strategies.${key}.deriveConstraint(req, ctx),`);
+          }
+        }
+        lines.push("}");
+        this.deriveSyncConstraints = new Function("req", "ctx", lines.join("\n")).bind(this);
+      }
+    };
+    module.exports = Constrainer;
+  }
+});
+
+// node_modules/find-my-way/lib/http-methods.js
+var require_http_methods = __commonJS({
+  "node_modules/find-my-way/lib/http-methods.js"(exports, module) {
+    "use strict";
+    var httpMethods = [
+      "ACL",
+      "BIND",
+      "CHECKOUT",
+      "CONNECT",
+      "COPY",
+      "DELETE",
+      "GET",
+      "HEAD",
+      "LINK",
+      "LOCK",
+      "M-SEARCH",
+      "MERGE",
+      "MKACTIVITY",
+      "MKCALENDAR",
+      "MKCOL",
+      "MOVE",
+      "NOTIFY",
+      "OPTIONS",
+      "PATCH",
+      "POST",
+      "PROPFIND",
+      "PROPPATCH",
+      "PURGE",
+      "PUT",
+      "QUERY",
+      "REBIND",
+      "REPORT",
+      "SEARCH",
+      "SOURCE",
+      "SUBSCRIBE",
+      "TRACE",
+      "UNBIND",
+      "UNLINK",
+      "UNLOCK",
+      "UNSUBSCRIBE"
+    ];
+    module.exports = httpMethods;
+  }
+});
+
 // node_modules/find-my-way/index.js
 var require_find_my_way = __commonJS({
   "node_modules/find-my-way/index.js"(exports, module) {
@@ -32685,7 +33593,8 @@ var require_find_my_way = __commonJS({
     var isRegexSafe = require_safe_regex2();
     var deepEqual = require_fast_deep_equal();
     var { prettyPrintTree } = require_pretty_print();
-    var { StaticNode, NODE_TYPES } = require_node();
+    var { createStaticNode, NODE_TYPES } = require_node();
+    var { compileTree } = require_compiler();
     var Constrainer = require_constrainer();
     var httpMethods = require_http_methods();
     var httpMethodStrategy = require_http_method();
@@ -32693,6 +33602,7 @@ var require_find_my_way = __commonJS({
     var OPTIONAL_PARAM_REGEXP = /(\/:[^/()]*?)\?(\/?)/;
     var ESCAPE_REGEXP = /[.*+?^${}()|[\]\\]/g;
     var REMOVE_DUPLICATE_SLASHES_REGEXP = /\/\/+/g;
+    var parseUrl = typeof URL.parse === "function" ? URL.parse : (url) => URL.canParse(url) ? new URL(url) : null;
     if (!isRegexSafe(OPTIONAL_PARAM_REGEXP)) {
       throw new Error("the OPTIONAL_PARAM_REGEXP is not safe, update this module");
     }
@@ -32741,8 +33651,15 @@ var require_find_my_way = __commonJS({
       this.constrainer = new Constrainer(opts.constraints);
       this.useSemicolonDelimiter = opts.useSemicolonDelimiter || false;
       this.routes = [];
+      this._routesByMethodAndPattern = /* @__PURE__ */ new Map();
       this.trees = /* @__PURE__ */ Object.create(null);
       this._treeGET = null;
+      this._compiledGET = null;
+      this._compiledTrees = /* @__PURE__ */ Object.create(null);
+    }
+    function routesWithMethodAndPattern(router, method, pattern) {
+      const byPattern = router._routesByMethodAndPattern.get(method);
+      return byPattern === void 0 ? void 0 : byPattern.get(pattern);
     }
     Router.prototype.on = function on(method, path, opts, handler, store2) {
       if (typeof opts === "function") {
@@ -32789,13 +33706,15 @@ var require_find_my_way = __commonJS({
       }
       this.constrainer.validateConstraints(constraints);
       this.constrainer.noteUsage(constraints);
+      this._compiledGET = null;
+      this._compiledTrees = /* @__PURE__ */ Object.create(null);
       if (this.trees[method] === void 0) {
-        this.trees[method] = new StaticNode("/");
+        this.trees[method] = createStaticNode("/");
       }
       let pattern = path;
       if (pattern === "*" && this.trees[method].prefix.length !== 0) {
         const currentRoot = this.trees[method];
-        this.trees[method] = new StaticNode("");
+        this.trees[method] = createStaticNode("");
         this.trees[method].setStaticChild("/", currentRoot);
       }
       let currentNode = this.trees[method];
@@ -32826,6 +33745,8 @@ var require_find_my_way = __commonJS({
           let backtrack = "";
           const regexps = [];
           let nodePatternParts = "";
+          let nodeParamCount = 0;
+          let nodeStaticLength = 0;
           let lastParamStartIndex = i + 1;
           for (let j = lastParamStartIndex; ; j++) {
             const charCode = pattern.charCodeAt(j);
@@ -32835,6 +33756,7 @@ var require_find_my_way = __commonJS({
             if (isRegexParam || isStaticPart || isEndOfNode) {
               const paramName = pattern.slice(lastParamStartIndex, j);
               params.push(paramName);
+              nodeParamCount++;
               isRegexNode = isRegexNode || isRegexParam || isStaticPart;
               if (isRegexParam) {
                 const endOfRegexIndex = getClosingParenthensePosition(pattern, j);
@@ -32864,6 +33786,7 @@ var require_find_my_way = __commonJS({
                 staticPart = staticPart.replaceAll("::", ":");
                 staticPart = staticPart.replaceAll("%", "%25");
                 regexps.push(backtrack = escapeRegExp(staticPart));
+                nodeStaticLength += staticPart.length;
               }
               lastParamStartIndex = j + 1;
               nodePatternParts += "()" + staticPart;
@@ -32873,7 +33796,7 @@ var require_find_my_way = __commonJS({
                 pattern = pattern.slice(0, i + 1) + nodePattern + pattern.slice(j);
                 i += nodePattern.length;
                 const regex = isRegexNode ? new RegExp("^" + regexps.join("") + "$") : null;
-                currentNode = currentNode.createParametricChild(regex, staticPart || null, nodePath);
+                currentNode = currentNode.createParametricChild(regex, staticPart || null, nodePath, nodeParamCount, nodeStaticLength);
                 parentNodePathIndex = i + 1;
                 break;
               }
@@ -32894,14 +33817,27 @@ var require_find_my_way = __commonJS({
       if (pattern === "*") {
         pattern = "/*";
       }
-      for (const existRoute of this.routes) {
-        const routeConstraints = existRoute.opts.constraints || {};
-        if (existRoute.method === method && existRoute.pattern === pattern && deepEqual(routeConstraints, constraints)) {
-          throw new Error(`Method '${method}' already declared for route '${pattern}' with constraints '${JSON.stringify(constraints)}'`);
+      const sameRoutes = routesWithMethodAndPattern(this, method, pattern);
+      if (sameRoutes !== void 0) {
+        for (const existRoute of sameRoutes) {
+          const routeConstraints = existRoute.opts.constraints || {};
+          if (deepEqual(routeConstraints, constraints)) {
+            throw new Error(`Method '${method}' already declared for route '${pattern}' with constraints '${JSON.stringify(constraints)}'`);
+          }
         }
       }
       const route = { method, path, pattern, params, opts, handler, store: store2 };
       this.routes.push(route);
+      if (sameRoutes !== void 0) {
+        sameRoutes.push(route);
+      } else {
+        let byPattern = this._routesByMethodAndPattern.get(method);
+        if (byPattern === void 0) {
+          byPattern = /* @__PURE__ */ new Map();
+          this._routesByMethodAndPattern.set(method, byPattern);
+        }
+        byPattern.set(pattern, [route]);
+      }
       currentNode.addRoute(route, this.constrainer);
     };
     Router.prototype.hasRoute = function hasRoute(method, path, constraints) {
@@ -32911,6 +33847,12 @@ var require_find_my_way = __commonJS({
     Router.prototype.findRoute = function findNode(method, path, constraints = {}) {
       if (this.trees[method] === void 0) {
         return null;
+      }
+      if (this.ignoreDuplicateSlashes) {
+        path = removeDuplicateSlashes(path);
+      }
+      if (this.ignoreTrailingSlash) {
+        path = trimLastSlash(path);
       }
       let pattern = path;
       let currentNode = this.trees[method];
@@ -33009,9 +33951,13 @@ var require_find_my_way = __commonJS({
       if (!this.caseSensitive) {
         pattern = pattern.toLowerCase();
       }
-      for (const existRoute of this.routes) {
+      const sameRoutes = routesWithMethodAndPattern(this, method, pattern);
+      if (sameRoutes === void 0) {
+        return null;
+      }
+      for (const existRoute of sameRoutes) {
         const routeConstraints = existRoute.opts.constraints || {};
-        if (existRoute.method === method && existRoute.pattern === pattern && deepEqual(routeConstraints, constraints)) {
+        if (deepEqual(routeConstraints, constraints)) {
           return {
             handler: existRoute.handler,
             store: existRoute.store,
@@ -33029,9 +33975,12 @@ var require_find_my_way = __commonJS({
       this._rebuild(this.routes);
     };
     Router.prototype.reset = function reset() {
+      this._compiledGET = null;
+      this._compiledTrees = /* @__PURE__ */ Object.create(null);
       this.trees = /* @__PURE__ */ Object.create(null);
       this._treeGET = null;
       this.routes = [];
+      this._routesByMethodAndPattern = /* @__PURE__ */ new Map();
     };
     Router.prototype.off = function off(method, path, constraints) {
       assert(typeof path === "string", "Path should be a string");
@@ -33112,8 +34061,189 @@ var require_find_my_way = __commonJS({
         }
         path = absolutePath;
       }
+      let sanitizedUrl;
+      let querystring2;
+      let shouldDecodeParam;
+      try {
+        sanitizedUrl = path.length >= MIN_NATIVE_SCAN_LENGTH ? safeDecodeURINativeScan(path, this.useSemicolonDelimiter) : safeDecodeURICharScan(path, this.useSemicolonDelimiter, 1);
+        path = sanitizedUrl.path;
+        querystring2 = sanitizedUrl.querystring;
+        shouldDecodeParam = sanitizedUrl.shouldDecodeParam;
+      } catch (error) {
+        return this._onBadUrl(path);
+      }
       if (this.ignoreDuplicateSlashes) {
         path = removeDuplicateSlashes(path);
+      }
+      if (this.ignoreTrailingSlash) {
+        path = trimLastSlash(path);
+      }
+      const originPath = path;
+      if (this.caseSensitive === false) {
+        path = path.toLowerCase();
+      }
+      const maxParamLength = this.maxParamLength;
+      let pathIndex = currentNode.prefix.length;
+      const pathLen = path.length;
+      let paramsCount = 0;
+      let param0, param1, param2, param3;
+      let extraParams = null;
+      const brothersNodesStack = [];
+      let maxParamLengthExceeded = false;
+      while (true) {
+        if (pathIndex === pathLen && currentNode.isLeafNode) {
+          const handle = currentNode.handlerStorage.getMatchingHandler(derivedConstraints);
+          if (handle !== null) {
+            return {
+              handler: handle.handler,
+              store: handle.store,
+              params: handle._createParamsObject(param0, param1, param2, param3, extraParams),
+              searchParams: this.querystringParser(querystring2)
+            };
+          }
+        }
+        let node = currentNode.getNextNode(path, pathIndex, brothersNodesStack, paramsCount);
+        if (node === null) {
+          if (brothersNodesStack.length === 0) {
+            if (maxParamLengthExceeded && this.onMaxParamLength) {
+              return this._onMaxParamLength(originPath);
+            }
+            return null;
+          }
+          const stackLength = brothersNodesStack.length;
+          paramsCount = brothersNodesStack[stackLength - 1];
+          pathIndex = brothersNodesStack[stackLength - 2];
+          node = brothersNodesStack[stackLength - 3];
+          brothersNodesStack.length = stackLength - 3;
+        }
+        currentNode = node;
+        while (true) {
+          if (currentNode.kind === NODE_TYPES.STATIC) {
+            pathIndex += currentNode.prefix.length;
+            break;
+          }
+          let paramEndIndex = pathLen;
+          if (currentNode.kind === NODE_TYPES.PARAMETRIC) {
+            paramEndIndex = originPath.indexOf("/", pathIndex);
+            if (paramEndIndex === -1) {
+              paramEndIndex = pathLen;
+            }
+          }
+          let param = originPath.slice(pathIndex, paramEndIndex);
+          if (shouldDecodeParam) {
+            param = safeDecodeURIComponent(param);
+          }
+          let matched = true;
+          let regexMatches = null;
+          if (currentNode.isRegex) {
+            if (param.length > currentNode.regexParamCount * maxParamLength + currentNode.regexStaticLength) {
+              maxParamLengthExceeded = true;
+              matched = false;
+            } else if ((regexMatches = currentNode.regex.exec(param)) === null) {
+              matched = false;
+            } else {
+              for (let i = 1; i < regexMatches.length; i++) {
+                const matchedParam = regexMatches[i] ?? "";
+                if (matchedParam.length > maxParamLength) {
+                  maxParamLengthExceeded = true;
+                  matched = false;
+                  break;
+                }
+              }
+            }
+          } else if (currentNode.kind === NODE_TYPES.PARAMETRIC && param.length > maxParamLength) {
+            maxParamLengthExceeded = true;
+            matched = false;
+          }
+          if (matched) {
+            if (regexMatches === null) {
+              if (paramsCount === 0) param0 = param;
+              else if (paramsCount === 1) param1 = param;
+              else if (paramsCount === 2) param2 = param;
+              else if (paramsCount === 3) param3 = param;
+              else {
+                if (extraParams === null) extraParams = [];
+                extraParams[paramsCount - 4] = param;
+              }
+              paramsCount++;
+            } else {
+              for (let i = 1; i < regexMatches.length; i++) {
+                const value = regexMatches[i] ?? "";
+                if (paramsCount === 0) param0 = value;
+                else if (paramsCount === 1) param1 = value;
+                else if (paramsCount === 2) param2 = value;
+                else if (paramsCount === 3) param3 = value;
+                else {
+                  if (extraParams === null) extraParams = [];
+                  extraParams[paramsCount - 4] = value;
+                }
+                paramsCount++;
+              }
+            }
+            pathIndex = paramEndIndex;
+            break;
+          }
+          if (brothersNodesStack.length === 0) {
+            if (maxParamLengthExceeded && this.onMaxParamLength) {
+              return this._onMaxParamLength(originPath);
+            }
+            return null;
+          }
+          const stackLength = brothersNodesStack.length;
+          paramsCount = brothersNodesStack[stackLength - 1];
+          pathIndex = brothersNodesStack[stackLength - 2];
+          currentNode = brothersNodesStack[stackLength - 3];
+          brothersNodesStack.length = stackLength - 3;
+        }
+      }
+    };
+    Router.prototype.compile = function compile() {
+      this.find = Router.prototype._findCompiled;
+      this.lookup = Router.prototype._lookupCompiled;
+      for (const method in this.trees) {
+        this._compileTree(method);
+      }
+      return this;
+    };
+    Router.prototype._compileTree = function _compileTree(method) {
+      const tree = this.trees[method];
+      if (tree === void 0) return null;
+      const compiled = compileTree(this, tree);
+      if (method === "GET") {
+        this._compiledGET = compiled;
+      } else {
+        this._compiledTrees[method] = compiled;
+      }
+      return compiled;
+    };
+    Router.prototype._findCompiled = function _findCompiled(method, path, derivedConstraints) {
+      let compiled = method === "GET" ? this._compiledGET : this._compiledTrees[method];
+      if (compiled == null) {
+        compiled = this._compileTree(method);
+        if (compiled === null) return null;
+      }
+      return compiled.find(path, derivedConstraints);
+    };
+    Router.prototype._lookupCompiled = function _lookupCompiled(req, res, ctx, done) {
+      if (typeof ctx === "function" || done !== void 0) {
+        return Router.prototype.lookup.call(this, req, res, ctx, done);
+      }
+      const derivedConstraints = this.constrainer.deriveConstraints(req, ctx);
+      const method = req.method;
+      let compiled = method === "GET" ? this._compiledGET : this._compiledTrees[method];
+      if (compiled == null) {
+        compiled = this._compileTree(method);
+        if (compiled === null) return this._defaultRoute(req, res, ctx);
+      }
+      return compiled.lookup(req.url, derivedConstraints, req, res, ctx);
+    };
+    Router.prototype._findSanitized = function _findSanitized(matcher, path, derivedConstraints) {
+      if (path.charCodeAt(0) !== 47) {
+        const absolutePath = getPathFromAbsoluteUrl(path);
+        if (absolutePath === null) {
+          return this._onBadUrl(path);
+        }
+        path = absolutePath;
       }
       let sanitizedUrl;
       let querystring2;
@@ -33126,6 +34256,9 @@ var require_find_my_way = __commonJS({
       } catch (error) {
         return this._onBadUrl(path);
       }
+      if (this.ignoreDuplicateSlashes) {
+        path = removeDuplicateSlashes(path);
+      }
       if (this.ignoreTrailingSlash) {
         path = trimLastSlash(path);
       }
@@ -33133,121 +34266,7 @@ var require_find_my_way = __commonJS({
       if (this.caseSensitive === false) {
         path = path.toLowerCase();
       }
-      const maxParamLength = this.maxParamLength;
-      let pathIndex = currentNode.prefix.length;
-      const params = [];
-      const pathLen = path.length;
-      const brothersNodesStack = [];
-      let maxParamLengthExceeded = false;
-      while (true) {
-        if (pathIndex === pathLen && currentNode.isLeafNode) {
-          const handle = currentNode.handlerStorage.getMatchingHandler(derivedConstraints);
-          if (handle !== null) {
-            return {
-              handler: handle.handler,
-              store: handle.store,
-              params: handle._createParamsObject(params),
-              searchParams: this.querystringParser(querystring2)
-            };
-          }
-        }
-        let node = currentNode.getNextNode(path, pathIndex, brothersNodesStack, params.length);
-        if (node === null) {
-          if (brothersNodesStack.length === 0) {
-            if (maxParamLengthExceeded && this.onMaxParamLength) {
-              return this._onMaxParamLength(originPath);
-            }
-            return null;
-          }
-          const brotherNodeState = brothersNodesStack.pop();
-          pathIndex = brotherNodeState.brotherPathIndex;
-          params.splice(brotherNodeState.paramsCount);
-          node = brotherNodeState.brotherNode;
-        }
-        currentNode = node;
-        while (true) {
-          if (currentNode.kind === NODE_TYPES.STATIC) {
-            pathIndex += currentNode.prefix.length;
-            break;
-          }
-          if (currentNode.kind === NODE_TYPES.WILDCARD) {
-            let param2 = originPath.slice(pathIndex);
-            if (shouldDecodeParam) {
-              param2 = safeDecodeURIComponent(param2);
-            }
-            params.push(param2);
-            pathIndex = pathLen;
-            break;
-          }
-          let paramEndIndex = originPath.indexOf("/", pathIndex);
-          if (paramEndIndex === -1) {
-            paramEndIndex = pathLen;
-          }
-          let param = originPath.slice(pathIndex, paramEndIndex);
-          if (shouldDecodeParam) {
-            param = safeDecodeURIComponent(param);
-          }
-          if (currentNode.isRegex) {
-            const matchedParameters = currentNode.regex.exec(param);
-            if (matchedParameters === null) {
-              if (brothersNodesStack.length === 0) {
-                if (maxParamLengthExceeded && this.onMaxParamLength) {
-                  return this._onMaxParamLength(originPath);
-                }
-                return null;
-              }
-              const brotherNodeState = brothersNodesStack.pop();
-              pathIndex = brotherNodeState.brotherPathIndex;
-              params.splice(brotherNodeState.paramsCount);
-              currentNode = brotherNodeState.brotherNode;
-              continue;
-            }
-            let regexMaxParamLengthExceeded = false;
-            for (let i = 1; i < matchedParameters.length; i++) {
-              const matchedParam = matchedParameters[i] ?? "";
-              if (matchedParam.length > maxParamLength) {
-                regexMaxParamLengthExceeded = true;
-                break;
-              }
-            }
-            if (regexMaxParamLengthExceeded) {
-              maxParamLengthExceeded = true;
-              if (brothersNodesStack.length === 0) {
-                if (this.onMaxParamLength) {
-                  return this._onMaxParamLength(originPath);
-                }
-                return null;
-              }
-              const brotherNodeState = brothersNodesStack.pop();
-              pathIndex = brotherNodeState.brotherPathIndex;
-              params.splice(brotherNodeState.paramsCount);
-              currentNode = brotherNodeState.brotherNode;
-              continue;
-            }
-            for (let i = 1; i < matchedParameters.length; i++) {
-              params.push(matchedParameters[i] ?? "");
-            }
-          } else {
-            if (param.length > maxParamLength) {
-              maxParamLengthExceeded = true;
-              if (brothersNodesStack.length === 0) {
-                if (this.onMaxParamLength) {
-                  return this._onMaxParamLength(originPath);
-                }
-                return null;
-              }
-              const brotherNodeState = brothersNodesStack.pop();
-              pathIndex = brotherNodeState.brotherPathIndex;
-              params.splice(brotherNodeState.paramsCount);
-              currentNode = brotherNodeState.brotherNode;
-              continue;
-            }
-            params.push(param);
-          }
-          pathIndex = paramEndIndex;
-          break;
-        }
-      }
+      return matcher(path, originPath, shouldDecodeParam, derivedConstraints, querystring2);
     };
     Router.prototype._rebuild = function(routes) {
       this.reset();
@@ -33334,13 +34353,16 @@ var require_find_my_way = __commonJS({
       return string.replace(ESCAPE_REGEXP, "\\$&");
     }
     function getPathFromAbsoluteUrl(url) {
+      if (url === "*") {
+        return url;
+      }
       const schemeEnd = url.indexOf("://");
       if (schemeEnd === -1) {
-        return url;
+        return null;
       }
       const scheme = url.slice(0, schemeEnd).toLowerCase();
       if (scheme !== "http" && scheme !== "https") {
-        return url;
+        return null;
       }
       const authorityStart = schemeEnd + 3;
       let authorityEnd = url.length;
@@ -33355,12 +34377,8 @@ var require_find_my_way = __commonJS({
       if (url.indexOf("#", authorityStart) !== -1 || authorityEnd === authorityStart) {
         return null;
       }
-      try {
-        const parsed = new URL(url);
-        if (parsed.protocol !== `${scheme}:` || parsed.host.length === 0) {
-          return null;
-        }
-      } catch (error) {
+      const parsed = parseUrl(url);
+      if (parsed === null || parsed.protocol !== `${scheme}:` || parsed.host.length === 0) {
         return null;
       }
       if (authorityEnd === url.length) {
@@ -33463,6 +34481,7 @@ var require_route = __commonJS({
     var { onRequestAbortHookRunner, lifecycleHooks, preParsingHookRunner, onTimeoutHookRunner, onRequestHookRunner } = require_hooks();
     var { normalizeSchema } = require_schemas();
     var { parseHeadOnSendHandlers } = require_head_route();
+    var { defaultInitOptions } = require_initial_config_validation();
     var {
       compileSchemasForValidation,
       compileSchemasForSerialization
@@ -33558,8 +34577,10 @@ var require_route = __commonJS({
           return503OnClosing = Object.hasOwn(options2, "return503OnClosing") ? options2.return503OnClosing : true;
           keepAliveConnections = fastifyArgs.keepAliveConnections;
         },
-        routing: router.lookup.bind(router),
-        // router func to find the right handler to call
+        // router func to find the right handler to call, not bound because
+        // router.compile() replaces router.lookup
+        routing: (req, res, done) => router.lookup(req, res, done),
+        compileRoutes: () => router.compile(),
         route,
         // configure a route in the fastify instance
         hasRoute,
@@ -33832,9 +34853,10 @@ var require_route = __commonJS({
         if (hasLogger === false && context.childLoggerFactory === defaultChildLoggerFactory) {
           childLogger = logger;
         } else {
-          const loggerOpts = {
-            level: context.logLevel
-          };
+          const loggerOpts = {};
+          if (context.logLevel) {
+            loggerOpts.level = context.logLevel;
+          }
           if (context.logSerializers) {
             loggerOpts.serializers = context.logSerializers;
           }
@@ -33874,12 +34896,21 @@ var require_route = __commonJS({
           const ac = new AbortController();
           request[kRequestSignal] = ac;
           request[kTimeoutTimer] = setTimeout(() => {
-            if (!reply.sent) {
-              const err = new FST_ERR_HANDLER_TIMEOUT(handlerTimeout, context.config?.url);
-              ac.abort(err);
-              reply[kReplyIsError] = true;
-              reply.send(err);
+            if (reply.sent === true) {
+              return;
             }
+            const err = new FST_ERR_HANDLER_TIMEOUT(handlerTimeout, context.config?.url);
+            ac.abort(err);
+            if (reply.sent === true) {
+              return;
+            }
+            if (reply.raw.headersSent === true) {
+              reply[kReplyIsError] = true;
+              reply.raw.destroy(err);
+              return;
+            }
+            reply[kReplyIsError] = true;
+            reply.send(err);
           }, handlerTimeout);
           const onAbort = () => {
             if (!ac.signal.aborted) {
@@ -33995,6 +35026,7 @@ var require_route = __commonJS({
           routerOptions[key] = options[key] ?? defaultOptions[key];
         }
       }
+      routerOptions.compile ??= defaultInitOptions.routerOptions.compile;
       return routerOptions;
     }
     function removeTrackedSocket() {
@@ -36171,7 +37203,7 @@ var require_light_my_request = __commonJS({
 var require_fastify = __commonJS({
   "node_modules/fastify/fastify.js"(exports, module) {
     "use strict";
-    var VERSION2 = "5.12.5";
+    var VERSION2 = "5.12.8";
     var Avvio = require_avvio();
     var http = __require("node:http");
     var diagnostics = __require("node:diagnostics_channel");
@@ -36247,6 +37279,21 @@ var require_fastify = __commonJS({
     var { buildErrorHandler } = require_error_handler();
     var { FSTWRN004, FSTDEP023, FSTDEP024, FSTDEP025 } = require_warnings();
     var initChannel = diagnostics.channel("fastify.initialization");
+    function asyncDisposableHook(disposable) {
+      return function(instance, done) {
+        disposable[Symbol.asyncDispose]().then(() => done(), done);
+      };
+    }
+    function disposableHook(disposable) {
+      return function(instance, done) {
+        try {
+          disposable[Symbol.dispose]();
+          done();
+        } catch (err) {
+          done(err);
+        }
+      };
+    }
     function fastify(serverOptions) {
       const {
         options,
@@ -36525,6 +37572,10 @@ var require_fastify = __commonJS({
       fastify2.ready = ready;
       fastify2.printPlugins = avvio.prettyPrint.bind(avvio);
       avvio.once("preReady", () => {
+        if (options.routerOptions.compile === true) {
+          router.compileRoutes();
+          fourOhFour.router.compile();
+        }
         fastify2.onClose((instance, done) => {
           fastify2[kState].closing = true;
           router.closeRoutes();
@@ -36678,6 +37729,15 @@ var require_fastify = __commonJS({
         } else {
           if (fn.constructor.name === "AsyncFunction" && fn.length === 3) {
             throw new errorCodes.FST_ERR_HOOK_INVALID_ASYNC_HANDLER();
+          }
+        }
+        if (name === "onClose" && typeof fn !== "function") {
+          if (typeof fn[Symbol.asyncDispose] === "function") {
+            fn = asyncDisposableHook(fn);
+          } else if (typeof fn[Symbol.dispose] === "function") {
+            fn = disposableHook(fn);
+          } else {
+            throw new errorCodes.FST_ERR_HOOK_INVALID_HANDLER(name, Object.prototype.toString.call(fn));
           }
         }
         if (name === "onClose") {
@@ -37413,7 +38473,7 @@ async function publicRelayRoutes(app) {
 }
 
 // server/src/relay-main.ts
-var VERSION = true ? "1.64.0" : "dev";
+var VERSION = true ? "1.65.0" : "dev";
 function fileStore(dir) {
   mkdirSync(dir, { recursive: true, mode: 448 });
   const file = join(dir, "relay.json");
