@@ -1,0 +1,489 @@
+// The owner's remote access (release 1.58, docs/OWNER.md): the system's owner administers any installation from far
+// away — the catalogue, kits and templates, stock, settings, features, accounts, updates — without ever seeing a
+// patient. It rides on the phones' sealed connection (platform/phone.ts, the owner's relay), so the hospital opens no
+// port and the relay reads nothing.
+//
+//   Who     A request sealed with one of the owner's keys. Only the owner's signed control file names them
+//           (control.json ownerKeys and, since 1.69, ownerDevices: releases.ts), so nobody at a hospital, and no relay,
+//           can add one. (1.69) A key is an owner's (everything below) or a support engineer's: by name, at the
+//           installations it names only, until a day, and without the work kept for the owner (ENGINEER_NEVER).
+//   As      The hospital's own owner account (the first active one), in a session marked as remote (sessions.device_id
+//           OWNER_REMOTE), one per device. It needs no PC to be signed in, and is not stopped by the phone app's switch.
+//   What    Only the routes in ALLOWED: each was read and found to carry no patient's data. Everything else — patients,
+//           orders, dispensing, the daily run, walk-ins, reports, records, messages, the audit log, backups — answers
+//           403 before any route runs. The session's permissions leave the same out (REMOTE_NEVER), and an answer that
+//           still carries a patient's field is not sent (carriesPatientData): three fences, each enough on its own.
+//   Seen    Everything done is in the hospital's audit log, marked ownerRemote (an engineer's with his name, remoteBy);
+//           Admin → Updates shows when the owner last connected, and (1.69) every screen says so while the owner or an
+//           engineer is working in it (ownerConnected). The hospital can turn it off: Admin → Settings → Security.
+import { randomBytes } from "node:crypto";
+import { statfsSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { recentChecks } from "../modules/admin/backup-check.js";
+import { lastOutcome } from "./update-progress.js";
+import { db } from "../db/index.js";
+import { isDemo } from "../db/demo.js";
+import { accessOf } from "../auth/access.js";
+import { settingBool, settingStr } from "../core/settings.js";
+import { nowIso, toLocalIso } from "../lib/time.js";
+import { displayCode, licenceStatus, machineCodeOrNull } from "./licence.js";
+import { lastBackupAt } from "../modules/admin/backup.js";
+import { lockState } from "./updater.js";
+import { nodeConfig } from "./node-config.js";
+import { remotePath } from "./remote-path.js";
+import { appVersion } from "./version.js";
+/** sessions.device_id of the owner's remote session (a linked phone's is its phone_devices id, a PC's is NULL). */
+export const OWNER_REMOTE = -1;
+const META = (k) => db().get("SELECT value FROM schema_meta WHERE key = ?", [k])?.value;
+const SET = (k, v) => db().run("INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)", [k, v]);
+/** A P-256 public key as the phone app writes it (65 bytes, base64url). */
+const KEY_RE = /^[A-Za-z0-9_-]{86,88}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const cleanName = (v) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) : "") || null;
+const codeOf = (v) => (typeof v === "string" ? v.toLowerCase().replace(/[^0-9a-f]/g, "") : "");
+/** One `ownerDevices` line, checked; null when it is not one (a line that cannot be read is left out, never widened). */
+export function parseOwnerDevice(v) {
+    if (!v || typeof v !== "object")
+        return null;
+    const o = v;
+    if (typeof o.key !== "string" || !KEY_RE.test(o.key))
+        return null;
+    if (o.role !== undefined && o.role !== "owner" && o.role !== "engineer")
+        return null;
+    const role = o.role === "engineer" ? "engineer" : "owner";
+    let machines = null;
+    if (o.machines != null) {
+        if (!Array.isArray(o.machines))
+            return null;
+        machines = [...new Set(o.machines.map(codeOf).filter((c) => c.length >= 8))];
+        if (!machines.length)
+            return null; // a list that names no installation reaches none: never "every one"
+    }
+    if (o.until != null && (typeof o.until !== "string" || !DATE_RE.test(o.until)))
+        return null;
+    return { key: o.key, name: cleanName(o.name), added: typeof o.added === "string" && DATE_RE.test(o.added) ? o.added : null, role,
+        ...(role === "engineer" ? { machines, until: o.until ?? null } : { machines: null, until: null }) };
+}
+/** The devices a control file names: its `ownerDevices`, then the keys of `ownerKeys` it has no line for (owners). */
+export function devicesFrom(keys, devices) {
+    const out = new Map();
+    const bad = new Set();
+    if (Array.isArray(devices))
+        for (const d of devices) {
+            const x = parseOwnerDevice(d);
+            if (x && !out.has(x.key))
+                out.set(x.key, x);
+            // a line the file has but this version cannot read: its key is not taken from ownerKeys as an owner's either
+            else if (!x && d && typeof d === "object" && typeof d.key === "string")
+                bad.add(d.key);
+        }
+    if (Array.isArray(keys))
+        for (const k of keys)
+            if (typeof k === "string" && KEY_RE.test(k) && !out.has(k) && !bad.has(k))
+                out.set(k, { key: k, name: null, added: null, role: "owner", machines: null, until: null });
+    return [...out.values()].slice(0, 40);
+}
+/** Today, here (YYYY-MM-DD): an engineer's access ends after its `until` day. */
+const today = () => nowIso().slice(0, 10);
+export const deviceEnded = (d, day = today()) => d.until != null && day > d.until;
+/** Every device the last signed control file named. */
+export function ownerDevices() {
+    try {
+        const stored = META("owner_devices");
+        if (stored != null) {
+            const v = JSON.parse(stored);
+            return Array.isArray(v) ? devicesFrom([], v) : [];
+        }
+        return devicesFrom(JSON.parse(META("owner_keys") ?? "[]"), []); // kept by a version before 1.69
+    }
+    catch {
+        return [];
+    }
+}
+export const ownerDevice = (key) => ownerDevices().find((d) => d.key === key) ?? null;
+/** The keys that may reach this installation now (an engineer's whose access has ended is left out); the relay's list too. */
+export function ownerKeys() { return ownerDevices().filter((d) => !deviceEnded(d)).map((d) => d.key); }
+/**
+ * From the signed control file only (updater.ts checkControl): `ownerKeys` and (1.69) `ownerDevices`. A device no longer
+ * named, or named differently, stops working at once: its session ends.
+ */
+export function setOwnerKeys(keys, devices) {
+    const list = devicesFrom(keys, devices);
+    const next = JSON.stringify(list), nextKeys = JSON.stringify(list.filter((d) => d.role === "owner").map((d) => d.key));
+    if (next === META("owner_devices") && nextKeys === (META("owner_keys") ?? "[]"))
+        return;
+    db().untracked(() => { SET("owner_keys", nextKeys); SET("owner_devices", next); db().run("DELETE FROM sessions WHERE device_id = ?", [OWNER_REMOTE]); });
+    sessions.clear();
+    actors.clear();
+    active = null;
+}
+/** The owner can reach this installation: a main server, and the owner has named at least one key. */
+export const ownerRemoteOn = () => nodeConfig().role === "server" && ownerKeys().length > 0;
+/** (1.69) The hospital's own switch (Admin → Settings → Security, owner.remote_allowed): the owner's remote access may come in, or not. */
+export const remoteAllowedHere = () => settingBool("owner.remote_allowed");
+/* ---------------- what the remote session may do ---------------- */
+/** Permissions the remote session never has: the work with patients, what shows them, and what copies the data. */
+export const REMOTE_NEVER = new Set(["dispense", "runs", "orders", "orders.verify", "walkin", "patients", "reports", "records", "admin.backups", "phone"]);
+/** (1.69) And an engineer's never: staff accounts and their sessions, installing updates, the pharmacy PCs. */
+export const ENGINEER_NEVER_PERMS = new Set(["admin.users", "admin.updates", "admin.network"]);
+/** The account's permissions as the remote session has them; an engineer's is never the owner's (roles, licence). */
+export function remoteAccess(a, device) {
+    const engineer = device?.role === "engineer";
+    return { ...a, owner: engineer ? false : a.owner,
+        perms: new Set([...a.perms].filter((p) => !REMOTE_NEVER.has(p) && !(engineer && ENGINEER_NEVER_PERMS.has(p)))) };
+}
+const ID = "\\d+", ANY = "[^/]+";
+const r = (methods, path) => [methods, new RegExp(`^/api/${path}/?$`)];
+/**
+ * Every route the remote session may call. Each was read, handler and helpers, for patients' data (release 1.58; the
+ * review's outcome is in docs/OWNER.md). A route not here is refused: a new route stays closed until someone reads it
+ * and adds it. Numeric ids are matched as numbers, so a route that acts on a patient (apply, from-patient,
+ * from-ticket, apply-kit) can never pass as an id. Left out on purpose, though they hold no patient: what copies the
+ * database (backups), bulk TEMP stock, moving a department's patients, renaming a patient status, badges, signing in
+ * or out, and the account's own password, PIN and two-step sign-in.
+ */
+export const ALLOWED = [
+    r("GET", "auth/(branding|logo|locations|me)"), r("POST", "auth/(activity|location)"),
+    r("GET", "lookups(/items)?"),
+    // the catalogue (not the opening label, which can carry a patient)
+    r("GET,POST", "items"), r("GET", "items/(facets|next-number|to-complete|standard-list)"), r("POST", "items/(fill-from-similar|standard-list)"),
+    r("GET,PATCH,PUT,DELETE", `items/${ANY}`), r("GET", `items/${ANY}/card`), r("POST", `items/${ANY}/(activate|deactivate)`),
+    // stock (not the movement ledgers or a recall's trace, which name patients; not the bulk TEMP stock)
+    r("GET", "stock/(overview|count-sheet|expiring|expired|placeholders|holds|reconcile)"), r("GET", `stock/items/${ANY}/batches`), r("GET", `stock/batches/${ID}`),
+    r("POST", "stock/(receive|count|holds)"), r("POST", `stock/batches/${ID}/adjust`), r("POST", `stock/holds/${ID}/release`),
+    // templates (not from a patient's orders or a walk-in ticket, nor applying one to a patient)
+    r("GET,POST", "rx-templates"), r("GET,PATCH,DELETE", `rx-templates/${ID}`), r("POST", `rx-templates/${ID}/(duplicate|lines)`), r("PATCH,DELETE", `rx-templates/${ID}/lines/${ID}`),
+    r("GET,POST", "order-templates"), r("GET,PATCH,DELETE", `order-templates/${ID}`), r("POST", `order-templates/${ID}/(duplicate|lines)`),
+    r("POST", `order-templates/${ID}/lines/${ID}/move`), r("PATCH,DELETE", `order-templates/${ID}/lines/${ID}`),
+    // operations and their kits (not applying a kit to a patient)
+    r("GET,POST", "operations"), r("GET,POST", "operations/(standard-kits|exclusions)"), r("PATCH,DELETE", `operations/exclusions/${ID}`),
+    r("GET,PATCH,DELETE", `operations/${ID}`), r("GET,POST", `operations/${ID}/kit`), r("PATCH", `operations/kits/${ID}`),
+    r("POST", `operations/kits/${ID}/lines`), r("PATCH,DELETE", `operations/kits/${ID}/lines/${ID}`),
+    // administration (not the audit log, backups, badges, a department's move, or resetting every setting)
+    r("GET,POST,DELETE", "admin/label-font"), r("POST", "admin/demo/reset"),
+    r("GET,POST", "admin/users"), r("PATCH", `admin/users/${ID}`), r("POST", `admin/users/${ID}/(reset-password|reset-two-step)`),
+    r("GET", "admin/sessions"), r("DELETE", `admin/sessions/${ANY}`),
+    r("GET,POST", "admin/locations"), r("PATCH,DELETE", `admin/locations/${ID}`),
+    r("GET,POST", "admin/departments"), r("PATCH,DELETE", `admin/departments/${ID}`),
+    r("GET,POST", `admin/lookups/${ANY}`), r("DELETE", `admin/lookups/${ANY}/${ANY}`), r("PATCH", `admin/lookups/(?!statuses/)${ANY}/${ANY}`),
+    r("GET", "admin/(settings|settings/schema|features|audit/facets|health|system|roles|roles/catalog|layouts)"),
+    r("PUT", "admin/settings"), r("POST", "admin/health/check-database"),
+    r("POST", "admin/roles"), r("PATCH,DELETE", `admin/roles/${ID}`), r("PUT,DELETE", `admin/layouts/${ANY}/${ANY}`),
+    r("GET", "layouts"),
+    // (1.69) what the owner's remote access did here, without a patient (owner-log below)
+    r("GET", "admin/owner-log"),
+    // safety rules and items' safety details (not a check for a patient, nor the alert log)
+    r("GET,POST", "safety/rules"), r("PUT,DELETE", `safety/rules/${ID}`), r("GET", "safety/(vocabulary|items)"), r("GET,PATCH", `safety/items/${ANY}`),
+    // barcodes of items (not the lookup, which also finds patients)
+    r("GET", `barcodes/item/${ANY}`), r("POST", "barcodes"), r("DELETE", `barcodes/${ANY}`),
+    // supply
+    r("GET,POST", "transfers"), r("GET", `transfers/(${ID}|levels|suggestions|redistribution)`), r("POST", "transfers/send"),
+    r("POST", `transfers/${ID}/(issue|receive|cancel|reject|refuse)`), r("PUT", `transfers/levels/${ANY}`),
+    r("GET,POST", "purchasing/(suppliers|orders|returns)"), r("PUT", `purchasing/suppliers/${ID}`), r("GET,PUT", `purchasing/orders/${ID}`),
+    r("POST", `purchasing/orders/${ID}/(send|cancel|close)`), r("GET", "purchasing/value"),
+    // totals only
+    r("GET", "analytics/(overview|stock-health|reorder|alerts)"), r("GET", `analytics/item/${ANY}`),
+    // updates
+    r("GET", "update/status"), r("POST", "update/(check|apply)"),
+    // (1.69) this installation's role, version, demo and lock state, for the demo ribbon and its "Start over now": the
+    // remote session gets a slim answer of its own (ownerLocalInfo), not the PC's addresses or its licence code
+    r("GET", "local/info"),
+];
+/**
+ * (1.69) The rule above as plain text, for the owner's screens (/auth/me `remoteAllowed`): they leave out a screen or an
+ * Admin section whose calls would only be refused. The server still decides every call (ownerMayCall).
+ */
+export const allowedRules = () => ALLOWED.map(([m, re]) => [m, re.source]);
+/**
+ * (1.69) GET /api/local/info for the remote session: what the demo ribbon and the update screens read (role, version,
+ * demo, locked), nothing else — not the PC's network addresses, its name or its licence code. No patient is in it.
+ */
+export function ownerLocalInfo() {
+    const lock = lockState();
+    return { app: "hospital-pharmacy", version: appVersion(), role: "server", name: "", needsSetup: false, online: true,
+        killed: lock.locked, lockMessage: lock.message, lockedSince: lock.since, lockReason: lock.reason, demo: isDemo(db) };
+}
+/**
+ * (1.69) Of ALLOWED, what an engineer's device never calls: the hospital's staff accounts, their sessions and the
+ * roles (who may do what at the hospital is the owner's and the hospital's business), wiping a demo, and installing an
+ * update (the owner decides when; an engineer may look and check). The licence and the off switch are never reachable
+ * from far away at all: only the owner's private key signs them.
+ */
+export const ENGINEER_NEVER = [
+    r("GET,POST,PUT,PATCH,DELETE", "admin/(users|sessions|roles)(/.*)?"), r("POST", "admin/demo/reset"), r("POST", "update/apply"),
+];
+/** Settings the remote session never writes: they send the hospital's data to a folder (backups, the HIS exchange), or (1.69) they are the hospital's own fence. */
+const SETTINGS_NEVER = /^(backup|his|owner)\./;
+/** (1.69) And an engineer's never: sign-in and session rules, the server's names, what pharmacy PCs keep, and the feature switches. */
+const ENGINEER_SETTINGS_NEVER = /^(auth|net|sync|feature)\./;
+export function ownerMayCall(method, url, device) {
+    const path = remotePath(url); // decoded as the routes see it; null when spelled to be read as another
+    if (path === null)
+        return false;
+    const m = method.toUpperCase();
+    const hit = (rules) => rules.some(([methods, re]) => (methods === "*" || methods.split(",").includes(m)) && re.test(path));
+    return hit(ALLOWED) && !(device?.role === "engineer" && hit(ENGINEER_NEVER));
+}
+/** Names of fields that hold a patient's data: an answer with one of them filled in is not sent. */
+const PATIENT_KEY = /^(patient|patients|patient_?(id|name|no|code|ref)|mrn|dispenseId|ticketId)$/i;
+const EXEMPT_KEY = new Set(["patientStatuses"]);
+/** True when the answer holds a patient's field (a number alone, a count, is not one). Looked at to a sane depth. */
+export function carriesPatientData(v, depth = 0) {
+    if (v == null || typeof v !== "object" || depth > 12)
+        return false;
+    if (Array.isArray(v))
+        return v.some((x) => carriesPatientData(x, depth + 1));
+    for (const [k, x] of Object.entries(v)) {
+        if (EXEMPT_KEY.has(k))
+            continue;
+        if (PATIENT_KEY.test(k)) {
+            const filled = typeof x === "string" ? x.trim() !== "" : typeof x === "object" ? x != null && (Array.isArray(x) ? x.length > 0 : Object.keys(x).length > 0)
+                : typeof x === "number" ? /id$/i.test(k) : false;
+            if (filled)
+                return true;
+        }
+        if (carriesPatientData(x, depth + 1))
+            return true;
+    }
+    return false;
+}
+/* ---------------- the sessions ---------------- */
+/** (1.69) One remote session per device: its key → the session's token, and the token → the device it is. */
+const sessions = new Map();
+const actors = new Map();
+/** (tests) */
+export function resetOwnerRemote() { sessions.clear(); actors.clear(); active = null; seenNoted.clear(); }
+/** The device a remote session's token belongs to; null for a token this server did not hand out since it started. */
+export const remoteActor = (token) => actors.get(token) ?? null;
+/** The owner as a device with no name (tests, and a session asked for without one). */
+const ANY_OWNER = { key: "", name: null, added: null, role: "owner", machines: null, until: null };
+/** The remote session's token for `device`: the hospital's own owner account, at its pharmacy. Null when it has no owner account. */
+export function ownerSession(device = ANY_OWNER) {
+    const u = db().all("SELECT id, role, role_id, location_id FROM users WHERE active = 1 ORDER BY id").find((x) => accessOf(x).owner);
+    if (!u)
+        return null;
+    const expires = toLocalIso(new Date(Date.now() + 12 * 3600_000));
+    const token = sessions.get(device.key);
+    const s = token ? db().get("SELECT token FROM sessions WHERE token = ? AND device_id = ? AND user_id = ? AND expires_at > ?", [token, OWNER_REMOTE, u.id, nowIso()]) : undefined;
+    let made = null;
+    db().untracked(() => {
+        if (s && token) {
+            db().run("UPDATE sessions SET expires_at = ?, last_seen_at = ?, locked_at = NULL WHERE token = ?", [expires, nowIso(), token]);
+            made = token;
+            return;
+        }
+        const loc = (u.location_id != null && db().get("SELECT id FROM locations WHERE id = ? AND active = 1", [u.location_id])?.id)
+            || db().get("SELECT id FROM locations WHERE active = 1 ORDER BY id LIMIT 1")?.id;
+        if (token) {
+            actors.delete(token);
+            sessions.delete(device.key);
+        }
+        if (!loc)
+            return;
+        made = randomBytes(32).toString("hex");
+        // remote sessions this server no longer hands out (another start, an old token) go
+        const live = [...actors.keys()];
+        db().run(`DELETE FROM sessions WHERE device_id = ?${live.length ? ` AND token NOT IN (${live.map(() => "?").join(",")})` : ""}`, [OWNER_REMOTE, ...live]);
+        db().run("INSERT INTO sessions(token,user_id,location_id,created_at,expires_at,last_seen_at,device_id) VALUES (?,?,?,?,?,?,?)", [made, u.id, loc, nowIso(), expires, nowIso(), OWNER_REMOTE]);
+        sessions.set(device.key, made);
+        actors.set(made, device);
+    });
+    return made;
+}
+/** When the owner last connected (shown to the hospital's admins), or null. */
+export const ownerLastSeen = () => META("owner_remote_seen") || null;
+/** The name the hospital's audit log gives an engineer's work (the owner's carries none: it is "the owner"). */
+export const remoteByOf = (d) => (d?.role === "engineer" ? d.name || "A support engineer" : undefined);
+const seenNoted = new Map();
+function noteSeen(d) {
+    db().untracked(() => SET("owner_remote_seen", nowIso()));
+    // once a session of work (an hour) per device, in the audit log too: the hospital sees who connected
+    if (Date.now() - (seenNoted.get(d.key) ?? 0) < 3600_000)
+        return;
+    seenNoted.set(d.key, Date.now());
+    const by = remoteByOf(d);
+    db().run("INSERT INTO audit_log(at, action, entity, details) VALUES (?,?,?,?)", [nowIso(), "owner.remote.connect", "system",
+        JSON.stringify({ ownerRemote: true, ...(by ? { remoteBy: by, remoteRole: "engineer" } : {}) })]);
+}
+/* ---------------- (1.69) the hospital sees it while it happens ---------------- */
+/** Working in the installation (not the control room's look every two minutes): since when, who, and the last call. */
+let active = null;
+/** How long after the last call the owner still counts as connected (an open screen calls at least every minute). */
+const CONNECTED_FOR_MS = 3 * 60_000;
+function noteActive(d, now = Date.now()) {
+    const by = remoteByOf(d) ?? null;
+    if (!active || now - active.last > CONNECTED_FOR_MS || active.by !== by)
+        active = { since: now, last: now, by, role: d.role };
+    else
+        active.last = now;
+}
+/**
+ * While the owner (or an engineer) works in this installation: since when and who (every screen shows it; /api/local/info
+ * on the main server, the heartbeat's answer on a pharmacy PC). Null when nobody is connected.
+ */
+export function ownerConnected(now = Date.now()) {
+    if (!active || now - active.last > CONNECTED_FOR_MS)
+        return null;
+    return { since: toLocalIso(new Date(active.since)), role: active.role, by: active.by };
+}
+/**
+ * (1.59) The control room's line for this installation (the owner app, docs/OWNER.md): how it is doing — its licence,
+ * its pharmacy PCs, its last backup, whether it is locked. Counts and times only: nothing about any patient or person.
+ */
+export async function ownerHealth() {
+    const l = licenceStatus(), lock = lockState();
+    const since = toLocalIso(new Date(Date.now() - 15 * 60_000));
+    const pcs = db().get(`SELECT COUNT(*) total, COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) online,
+       COALESCE(SUM(pending_ops), 0) waiting, COALESCE(SUM(failed_ops), 0) failed FROM nodes WHERE status = 'active'`, [since]);
+    const backup = lastBackupAt();
+    return {
+        // (1.69) graceUntil: the last day of the grace period, so the owner knows how long is left (FINDINGS #10)
+        licence: { state: l.state, expires: l.expires, pharmacyPcs: l.pharmacyPcs, graceUntil: l.graceUntil },
+        pcs: { total: pcs?.total ?? 0, online: pcs?.online ?? 0 },
+        lastBackup: backup ? toLocalIso(backup) : null,
+        // (1.69) lockMessage / lockedSince: what the hospital's screens say while it is locked, and since when (the owner's
+        // off switch shows "Locked ✓" only once the installation itself says so)
+        locked: lock.locked, lockReason: lock.reason, lockMessage: lock.locked ? (lock.message ?? null) : null, lockedSince: lock.locked ? (lock.since ?? null) : null,
+        system: await systemVerdict({ waiting: pcs?.waiting ?? 0, failed: pcs?.failed ?? 0 }),
+        update: lastOutcome(),
+        // the installation's clock, so the control room can tell when it is wrong
+        now: Date.now(),
+    };
+}
+/**
+ * (1.69) The hospital's own Admin → System health, as counts (FINDINGS #11, comparison #6): its verdict, how many lines
+ * are green, amber and red, which lines are not green (their fixed names only: a pharmacy PC's line is "Pharmacy PC",
+ * never its name), and a few numbers. Nothing a line's text says (paths, PC names, error text) is sent.
+ */
+let verdictKept = null;
+/** Worked out at most once a minute (a backup folder on a PC that is off takes seconds to give up on). */
+function systemVerdict(work) {
+    if (!verdictKept || Date.now() - verdictKept.at > 60_000)
+        verdictKept = { at: Date.now(), v: systemVerdictNow(work).catch(() => null) };
+    return verdictKept.v;
+}
+async function systemVerdictNow(work) {
+    // (imported when asked: the health page reads the phone relay's state, and phone.ts imports this file)
+    const { healthReport } = await import("../modules/admin/health.js");
+    const r = await healthReport();
+    const count = { ok: 0, warn: 0, danger: 0 };
+    for (const i of r.items)
+        if (i.level !== "info")
+            count[i.level]++;
+    const problems = r.items.filter((i) => i.level === "warn" || i.level === "danger")
+        .map((i) => ({ key: i.key.startsWith("node_") ? "node" : i.key, label: i.key.startsWith("node_") ? "Pharmacy PC" : i.label, level: i.level }))
+        .slice(0, 30);
+    const check = recentChecks(1)[0];
+    const syncIssues = db().get("SELECT COUNT(*) n FROM sync_issues WHERE resolved_at IS NULL")?.n ?? 0;
+    return {
+        overall: r.overall, at: r.at, count, problems,
+        diskFree: freeDiskBytes(), dbBytes: dbFileBytes(),
+        syncIssues, waitingWork: work.waiting, failedWork: work.failed,
+        backupCheck: check ? { at: check.at, ok: check.ok } : null,
+    };
+}
+/** (tests) */
+export function resetOwnerHealth() { verdictKept = null; }
+const dbPath = () => (db().file === ":memory:" ? null : resolve(process.cwd(), db().file));
+const freeDiskBytes = () => { const p = dbPath(); try {
+    if (!p)
+        return null;
+    const s = statfsSync(dirname(p));
+    return s.bavail * s.bsize;
+}
+catch {
+    return null;
+} };
+const dbFileBytes = () => { const p = dbPath(); try {
+    return p ? statSync(p).size : null;
+}
+catch {
+    return null;
+} };
+/**
+ * (1.69) What the owner's remote access did in this installation, for the owner's Control and the hospital's admins:
+ * the audit log's ownerRemote lines only, and only those that hold nothing about a patient (carriesPatientData, and
+ * never a line about a patient, an order or a dispense), each with its plain sentence.
+ */
+const PATIENT_ENTITY = /patient|order|dispens|walkin|ticket|run|admission|stay/i;
+export function ownerLog(limit = 100, describe) {
+    const rows = db().all(`SELECT id, at, action, entity, entity_id AS entityId, details, user_id AS userId, location_id AS locationId FROM audit_log
+     WHERE details LIKE '%"ownerRemote":true%' ORDER BY id DESC LIMIT ?`, [Math.min(500, Math.max(1, limit)) * 3]);
+    const safe = rows.filter((r) => {
+        if (r.entity && PATIENT_ENTITY.test(r.entity))
+            return false;
+        let d;
+        try {
+            d = r.details ? JSON.parse(r.details) : null;
+        }
+        catch {
+            return false;
+        }
+        return !carriesPatientData(d);
+    }).slice(0, limit);
+    const said = describe ? describe(safe) : [];
+    return safe.map((r, i) => {
+        const d = JSON.parse(r.details ?? "{}");
+        return { id: r.id, at: r.at, action: r.action, entity: r.entity, entityId: r.entityId, summary: said[i] ?? null,
+            by: typeof d.remoteBy === "string" ? { role: "engineer", name: d.remoteBy } : { role: "owner", name: null } };
+    });
+}
+const refuse = (status, error, code) => ({ status, body: { error, code } });
+/** (1.69) Why this device may not come in here now (an engineer's: another installation, or his time is over), or null. */
+export function deviceRefusal(d, machine = machineCodeOrNull(), day = today()) {
+    if (d.role !== "engineer")
+        return null;
+    if (deviceEnded(d, day))
+        return refuse(403, `This engineer's access ended on ${d.until}`, "access_ended");
+    if (d.machines && !(machine && d.machines.includes(machine)))
+        return refuse(403, "This engineer's access does not include this installation", "not_your_installation");
+    return null;
+}
+/**
+ * One request sealed with `key` (the envelope opened with it, so whoever sent it holds that key). `forward` runs an
+ * allowed call in the device's remote session and gives its answer (phone.ts).
+ */
+export async function ownerAct(key, req, forward) {
+    const device = nodeConfig().role === "server" ? ownerDevice(key) : null;
+    if (!device)
+        return refuse(403, "Refused", "refused");
+    const no = deviceRefusal(device);
+    if (no)
+        return no;
+    const allowed = remoteAllowedHere();
+    if (allowed)
+        noteSeen(device);
+    if (req.m == null) {
+        // hello: which installation this is, as it says itself; and whether the hospital lets the owner's remote access in
+        const code = machineCodeOrNull();
+        const hello = { hospital: settingStr("hospital.name") || null, machine: code ? displayCode(code) : null, version: appVersion(), demo: isDemo(db), health: await ownerHealth(), remoteAllowed: allowed };
+        // (the same fence as every answer: should a count's name ever look like a patient's field, it is not sent)
+        if (carriesPatientData(hello))
+            return refuse(403, "This answer holds a patient's data: it is not sent to the owner's remote access", "patient_data");
+        return { status: 200, body: hello };
+    }
+    if (!allowed)
+        return refuse(403, "The hospital has turned off the owner's remote access (its Admin → Settings → Security)", "hospital_off");
+    const method = String(req.m).toUpperCase(), url = String(req.u ?? "");
+    if (!ownerMayCall(method, url, device))
+        return device.role === "engineer" && ownerMayCall(method, url)
+            ? refuse(403, "Kept for the system's owner: an engineer's access does not include it", "not_engineer")
+            : refuse(403, "Not part of the owner's remote access: it is kept to what holds no patient's data", "not_remote");
+    if (method === "PUT" && /^\/api\/admin\/settings\/?$/.test(remotePath(url) ?? "") && req.b && typeof req.b === "object") {
+        const keys = Object.keys(req.b);
+        if (keys.some((k) => SETTINGS_NEVER.test(k)))
+            return refuse(403, "The owner's remote access does not change where backups or the hospital system's files go, nor the hospital's own switch for it", "not_remote");
+        if (device.role === "engineer" && keys.some((k) => ENGINEER_SETTINGS_NEVER.test(k)))
+            return refuse(403, "Kept for the system's owner: an engineer's access does not change sign-in, network or feature settings", "not_engineer");
+    }
+    if (method === "GET" && /^\/api\/local\/info\/?$/.test(remotePath(url) ?? ""))
+        return { status: 200, body: ownerLocalInfo() };
+    const t = ownerSession(device);
+    if (!t)
+        return refuse(409, "This installation has no active owner account (or no pharmacy) to work as", "no_owner_account");
+    noteActive(device);
+    const a = await forward(t, method, url, req.b);
+    if (a.status < 400 && carriesPatientData(a.body))
+        return refuse(403, "This answer holds a patient's data: it is not sent to the owner's remote access", "patient_data");
+    return a;
+}

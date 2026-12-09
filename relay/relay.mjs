@@ -38113,6 +38113,13 @@ function noteFailure(scope, ip, username) {
   sweep(now);
   for (const k of keys(scope, ip, username)) bucket(k, now).count++;
 }
+function allowCall(scope, key, max, now = Date.now()) {
+  sweep(now);
+  const b = bucket(`${scope}|${key}`, now);
+  if (b.count >= max) return false;
+  b.count++;
+  return true;
+}
 
 // server/src/platform/phone-crypto.ts
 var subtle = () => globalThis.crypto.subtle;
@@ -38356,7 +38363,8 @@ function findByMachine(machine) {
 }
 var ownerKeysSource = async () => {
   const c = await fetchControl();
-  return Array.isArray(c.ownerKeys) ? c.ownerKeys.filter((k) => typeof k === "string") : [];
+  const named = Array.isArray(c.ownerDevices) ? c.ownerDevices.map((d) => d?.key) : [];
+  return [...new Set([...Array.isArray(c.ownerKeys) ? c.ownerKeys : [], ...named].filter((k) => typeof k === "string"))];
 };
 var ownerKeysCache = null;
 var ownerKeysKeepMs = 10 * 6e4;
@@ -38371,7 +38379,8 @@ async function relayOwnerKeys(want, now = Date.now()) {
   return ownerKeysCache?.keys ?? null;
 }
 var ownerListText = (t) => `hps-owner-list:${t}`;
-async function ownerList(body, now = Date.now()) {
+var ownerFindText = (t, machine) => `hps-owner-find:${t}:${machine}`;
+async function ownerSigned(body, text, now) {
   if (!relayOn()) return { status: 404, body: { error: "Not found" } };
   let r;
   try {
@@ -38379,7 +38388,7 @@ async function ownerList(body, now = Date.now()) {
   } catch {
     return { status: 400, body: { error: "Bad request" } };
   }
-  const { pub, t, mac } = r;
+  const { pub, t, mac } = r ?? {};
   if (typeof pub !== "string" || typeof t !== "number" || typeof mac !== "string" || !/^[A-Za-z0-9_-]{86,88}$/.test(pub))
     return { status: 400, body: { error: "Bad request" } };
   if (Math.abs(now - t) > CLOCK_SKEW_MS) return { status: 401, body: { error: "The device's clock is off: set its time right", code: "clock" } };
@@ -38388,11 +38397,22 @@ async function ownerList(body, now = Date.now()) {
   if (!keys2.includes(pub)) return { status: 401, body: { error: "This device's key is not published", code: "refused" } };
   let ok = false;
   try {
-    ok = await relayMacOk(await relayMacKey((await relayKey()).priv, pub), ownerListText(t), mac);
+    ok = await relayMacOk(await relayMacKey((await relayKey()).priv, pub), text(t, r), mac);
   } catch {
     ok = false;
   }
   if (!ok) return { status: 401, body: { error: "Refused", code: "refused" } };
+  return { pub, r };
+}
+async function ownerFind(body, now = Date.now()) {
+  const o = await ownerSigned(body, (t, r) => ownerFindText(t, String(r.machine ?? "")), now);
+  if ("status" in o) return o;
+  const f = findByMachine(String(o.r.machine ?? "").slice(0, 80));
+  return f ? { status: 200, body: f, pub: o.pub } : { status: 404, body: { error: "No main server with this machine code is connected", code: "not_found" }, pub: o.pub };
+}
+async function ownerList(body, now = Date.now()) {
+  const o = await ownerSigned(body, (t) => ownerListText(t), now);
+  if ("status" in o) return o;
   const best = /* @__PURE__ */ new Map();
   for (const h of hospitals.values()) if (h.machine && (!best.has(h.machine) || h.lastPoll > best.get(h.machine).lastPoll)) best.set(h.machine, h);
   const installations = [...best.entries()].map(([machine, h]) => ({ machine, online: now - h.lastPoll < OFFLINE_AFTER_MS, lastSeen: new Date(h.lastPoll).toISOString() })).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
@@ -38401,6 +38421,7 @@ async function ownerList(body, now = Date.now()) {
 var relayStatus = () => ({ on: relayOn(), hospitals: [...hospitals.values()].filter((h) => Date.now() - h.lastPoll < OFFLINE_AFTER_MS).length });
 
 // server/src/platform/relay-routes.ts
+var OWNER_CALLS_PER_WINDOW = 3e3;
 var cors = (reply) => reply.header("access-control-allow-origin", "*").header("access-control-allow-methods", "POST, GET, OPTIONS").header("access-control-allow-headers", "content-type").header("access-control-max-age", "600");
 async function publicRelayRoutes(app) {
   app.addContentTypeParser("application/json", { parseAs: "string", bodyLimit: 4500 * 1024 }, (_req, body, done) => done(null, body));
@@ -38430,12 +38451,26 @@ async function publicRelayRoutes(app) {
   app.post("/owner/list", { bodyLimit: 4 * 1024, onRequest: json }, async (req, reply) => {
     cors(reply);
     try {
-      assertNotThrottled("relay", req.ip, "");
+      assertNotThrottled("relay-owner", req.ip, "");
     } catch {
-      return reply.status(429).send({ error: "Too many requests from this address \u2014 try again later" });
+      return reply.status(429).send({ error: "Too many refused requests from this address \u2014 try again later", code: "too_many" });
     }
     const a = await ownerList(String(req.body ?? ""));
-    if (a.status === 401) noteFailure("relay", req.ip, "");
+    if (a.status === 401) noteFailure("relay-owner", req.ip, "");
+    return reply.status(a.status).send(a.body);
+  });
+  app.options("/owner/find", async (_req, reply) => cors(reply).status(204).send());
+  app.post("/owner/find", { bodyLimit: 4 * 1024, onRequest: json }, async (req, reply) => {
+    cors(reply);
+    try {
+      assertNotThrottled("relay-owner", req.ip, "");
+    } catch {
+      return reply.status(429).send({ error: "Too many refused requests from this address \u2014 try again later", code: "too_many" });
+    }
+    const a = await ownerFind(String(req.body ?? ""));
+    if (a.status === 401) noteFailure("relay-owner", req.ip, "");
+    if (a.pub && !allowCall("relay-owner-calls", a.pub, OWNER_CALLS_PER_WINDOW))
+      return reply.status(429).send({ error: "This device asked too often \u2014 try again in a few minutes", code: "too_many" });
     return reply.status(a.status).send(a.body);
   });
   app.post("/to/:server", { bodyLimit: 600 * 1024, onRequest: json }, async (req, reply) => {
@@ -38473,7 +38508,7 @@ async function publicRelayRoutes(app) {
 }
 
 // server/src/relay-main.ts
-var VERSION = true ? "1.68.0" : "dev";
+var VERSION = true ? "1.69.0" : "dev";
 function fileStore(dir) {
   mkdirSync(dir, { recursive: true, mode: 448 });
   const file = join(dir, "relay.json");
