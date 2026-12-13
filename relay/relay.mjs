@@ -38311,6 +38311,10 @@ async function signedBy(headers, what, body) {
   }
   return { server, h };
 }
+function claimedByAnother(h, machine, now = Date.now()) {
+  for (const e of hospitals.values()) if (e !== h && e.machine === machine && now - e.lastPoll < OFFLINE_AFTER_MS) return true;
+  return false;
+}
 async function pollFor(headers, body, holdMs = POLL_HOLD_MS) {
   if (!relayOn()) return { status: 404, items: [] };
   const s = await signedBy(headers, "poll", body);
@@ -38322,6 +38326,7 @@ async function pollFor(headers, body, holdMs = POLL_HOLD_MS) {
     h.machine = typeof m === "string" && /^[0-9a-f]{8,64}$/.test(m) ? m : void 0;
   } catch {
   }
+  if (h.machine && claimedByAnother(h, h.machine)) h.machine = void 0;
   if (h.queue.length) return { status: 200, items: take(h).map(({ id, body: body2 }) => ({ id, body: body2 })) };
   if (h.poller) h.poller([]);
   const items = await new Promise((ok) => {
@@ -38508,7 +38513,7 @@ async function publicRelayRoutes(app) {
 }
 
 // server/src/relay-main.ts
-var VERSION = true ? "1.72.0" : "dev";
+var VERSION = true ? "1.73.0" : "dev";
 function fileStore(dir) {
   mkdirSync(dir, { recursive: true, mode: 448 });
   const file = join(dir, "relay.json");
