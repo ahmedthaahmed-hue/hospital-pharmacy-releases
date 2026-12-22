@@ -1,0 +1,1 @@
+import{Pt as e,_n as t,bn as n,mn as r}from"./ui-DvlYLR_c.js";var i=n(t(),1),a=r();function o({text:t,values:n}){let r=e(t);return(0,a.jsx)(a.Fragment,{children:(r??t).split(/(\{\d+\})/).map((e,t)=>{let o=/^\{(\d+)\}$/.exec(e);return o?(0,a.jsx)(i.Fragment,{children:n[Number(o[1])]},t):e?(0,a.jsx)(`span`,{translate:r?`no`:void 0,children:e},t):null})})}export{o as t};
