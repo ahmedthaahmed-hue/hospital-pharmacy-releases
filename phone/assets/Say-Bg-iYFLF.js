@@ -1,0 +1,1 @@
+import{Fn as e,Nn as t,Rn as n,mt as r}from"./ui-BQyFSvLe.js";var i=n(e(),1),a=t();function o({text:e,values:t}){let n=r(e);return(0,a.jsx)(a.Fragment,{children:(n??e).split(/(\{\d+\})/).map((e,r)=>{let o=/^\{(\d+)\}$/.exec(e);return o?(0,a.jsx)(i.Fragment,{children:t[Number(o[1])]},r):e?(0,a.jsx)(`span`,{translate:n?`no`:void 0,children:e},r):null})})}export{o as t};

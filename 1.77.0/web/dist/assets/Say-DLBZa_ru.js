@@ -1,0 +1,1 @@
+import{In as e,Nn as t,Ut as n,zn as r}from"./ui-BV6qnzJm.js";var i=r(e(),1),a=t();function o({text:e,values:t}){let r=n(e);return(0,a.jsx)(a.Fragment,{children:(r??e).split(/(\{\d+\})/).map((e,n)=>{let o=/^\{(\d+)\}$/.exec(e);return o?(0,a.jsx)(i.Fragment,{children:t[Number(o[1])]},n):e?(0,a.jsx)(`span`,{translate:r?`no`:void 0,children:e},n):null})})}export{o as t};
