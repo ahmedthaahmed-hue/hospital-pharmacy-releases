@@ -1,0 +1,1 @@
+import{Ca as e,Ta as t,qn as n,xa as r}from"./index-ju1luSgL.js";var i=t(e(),1),a=r();function o({text:e,values:t}){let r=n(e);return a.jsx(a.Fragment,{children:(r??e).split(/(\{\d+\})/).map((e,n)=>{let o=/^\{(\d+)\}$/.exec(e);return o?a.jsx(i.Fragment,{children:t[Number(o[1])]},n):e?a.jsx(`span`,{translate:r?`no`:void 0,children:e},n):null})})}export{o as t};

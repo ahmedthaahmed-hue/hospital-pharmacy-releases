@@ -1,0 +1,1 @@
+import{Da as e,Vi as t,ha as n,ka as r}from"./index-vqVSDlzP.js";var i=r(e(),1),a=n();function o({text:e,values:n}){let r=t(e);return a.jsx(a.Fragment,{children:(r??e).split(/(\{\d+\})/).map((e,t)=>{let o=/^\{(\d+)\}$/.exec(e);return o?a.jsx(i.Fragment,{children:n[Number(o[1])]},t):e?a.jsx(`span`,{translate:r?`no`:void 0,children:e},t):null})})}export{o as t};
